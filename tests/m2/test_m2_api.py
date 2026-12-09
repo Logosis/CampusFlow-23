@@ -19,7 +19,7 @@ from backend.shared.clock import format_time, utc_now
 from backend.shared.db import session_factory
 from backend.shared.errors import ApiError
 
-from tests.m2.conftest import call, calls_of, clear_config, seed_config, slot
+from tests.m2.conftest import call, calls_of, clear_config, run_timeout_scan, seed_config, slot
 
 APPROVER1 = "approver1"
 APPROVER2 = "approver2"
@@ -637,7 +637,7 @@ def test_timeout_worker_terminates_pending_and_releases(client, world):
         stored = db.get(Application, app_id)
         stored.expires_at = utc_now() - timedelta(seconds=1)
         db.commit()
-    asyncio.run(service._timeout_scan())
+    run_timeout_scan()
     detail = call(client, "get_application", {"applicationId": app_id}, account=STUDENT)
     assert detail["application"]["status"] == "TIMEOUT_CANCELLED"
     assert detail["application"]["terminatedAt"] is not None
@@ -658,10 +658,39 @@ def test_timeout_and_approval_cannot_both_win(client):
         stored.expires_at = utc_now() - timedelta(seconds=1)
         db.commit()
     approve(client, app_id, 1, account=APPROVER1, expected_version=application["version"])
-    asyncio.run(service._timeout_scan())
+    run_timeout_scan()
     detail = call(client, "get_application", {"applicationId": app_id}, account=STUDENT)
     assert detail["application"]["status"] == "PENDING"
     assert detail["application"]["currentLevel"] == 2
+
+
+def test_timeout_scan_follows_configured_interval(client):
+    """检查周期取自配置：周期内重复调用不扫描，跨过周期才处理下一条到期申请。"""
+    first = submit(client, period=slot(44))["application"]
+    with session_factory("m2")() as db:
+        row = db.get(ApprovalConfig, 1)
+        row.check_interval_seconds = 60
+        row.version += 1
+        db.commit()
+    with session_factory("m2")() as db:
+        db.get(Application, first["applicationId"]).expires_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+    run_timeout_scan()
+    assert call(client, "get_application", {"applicationId": first["applicationId"]},
+                account=STUDENT)["application"]["status"] == "TIMEOUT_CANCELLED"
+
+    second = submit(client, period=slot(48))["application"]
+    with session_factory("m2")() as db:
+        db.get(Application, second["applicationId"]).expires_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+    asyncio.run(service._timeout_scan())
+    assert call(client, "get_application", {"applicationId": second["applicationId"]},
+                account=STUDENT)["application"]["status"] == "PENDING", "周期内不应重新扫描"
+
+    service._last_scan -= 61
+    asyncio.run(service._timeout_scan())
+    assert call(client, "get_application", {"applicationId": second["applicationId"]},
+                account=STUDENT)["application"]["status"] == "TIMEOUT_CANCELLED"
 
 
 def test_pending_sync_is_recovered_after_interruption_before_dispatch(client, world, monkeypatch):
