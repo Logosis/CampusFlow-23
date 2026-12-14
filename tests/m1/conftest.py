@@ -101,6 +101,8 @@ def m1_client(tmp_path: Path, monkeypatch):
         if function != "query_master":
             raise AssertionError(function)
         operation = payload["operation"]
+        if operation == "LIST_SPACES":
+            return {"items": [SPACE_SCHOOL, SPACE_CS], "nextCursor": None}
         if operation == "GET_SPACE":
             return {"sp-school": SPACE_SCHOOL, "sp-cs": SPACE_CS}[payload["spaceId"]]
         if operation == "GET_SEAT":

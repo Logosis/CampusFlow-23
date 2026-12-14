@@ -445,9 +445,9 @@ async def maintain_master(input: ProxyInput, request: Request):
     space_id = input.get("spaceId")
     seat_id = input.get("seatId")
     if operation in {"UPDATE_SPACE", "UNREGISTER_SPACE"}:
-        current = await _master(request, "GET_SPACE", {"spaceId": space_id}, "USER")
+        current = await _master(request, "GET_SPACE", {"spaceId": space_id, "includeUnregistered": True}, "USER")
     elif operation in {"UPDATE_SEAT", "UNREGISTER_SEAT"}:
-        current = await _master(request, "GET_SEAT", {"seatId": seat_id}, "USER")
+        current = await _master(request, "GET_SEAT", {"seatId": seat_id, "includeUnregistered": True}, "USER")
         space_id = current["spaceId"]
     elif operation == "CREATE_SEAT":
         space_id = input.get("spaceId")
@@ -752,14 +752,12 @@ async def get_check_in_code(input: GetCheckInCodeInput, request: Request):
 async def check_in(input: CheckInInput, request: Request):
     identity = request.state.identity
     payload_hash = _hash(input.model_dump(mode="json"))
-    now = utc_now()
     with _session() as db:
         reservation = db.get(Reservation, input.reservationId)
         if reservation is None or reservation.user_id != identity["userId"]:
             raise ApiError("NOT_FOUND", "预约不存在")
         space_id = reservation.space_id
     await _permission(request, "m1.reservation.check_in", space_id)
-    campus_date = now.astimezone(CAMPUS_TZ).date().isoformat()
     with _session() as db:
         _lock(db, f"reservation:{input.reservationId}")
         reservation = db.scalar(select(Reservation).where(
@@ -780,6 +778,8 @@ async def check_in(input: CheckInInput, request: Request):
             raise ApiError("CONFLICT", "当前预约状态不能签到")
         if reservation.version != input.expectedVersion:
             raise ApiError("CONFLICT", "预约版本已变化")
+        now = utc_now()
+        campus_date = now.astimezone(CAMPUS_TZ).date().isoformat()
         start = _aware(reservation.start_time)
         if now < start or now >= start + timedelta(minutes=15):
             raise ApiError("CONFLICT", "当前不在签到窗口内")
@@ -857,53 +857,57 @@ def _scope_allows(permission: dict, space: dict) -> bool:
 
 @router.post("/get_usage", response_model=SuccessResponse[UsageOut])
 async def get_usage(input: GetUsageInput, request: Request):
-    permission = await _permission(request, "m1.usage.read", input.spaceId)
     start, end = parse_time(input.startTime), parse_time(input.endTime)
     _validate_period(start, end, whole_hours=False)
+    space_id = input.spaceId
+    permission = await _permission(request, "m1.usage.read", space_id)
     if input.seatId is not None:
-        seat = await _master(request, "GET_SEAT", {"seatId": input.seatId}, "USER")
-        if input.spaceId is not None and seat["spaceId"] != input.spaceId:
+        seat = await _master(request, "GET_SEAT", {"seatId": input.seatId, "includeUnregistered": True}, "USER")
+        if space_id is not None and seat["spaceId"] != space_id:
             raise ApiError("INVALID_ARGUMENT", "座位不属于指定教室")
+        space_id = seat["spaceId"]
+        if input.spaceId is None:
+            await _permission(request, "m1.usage.read", space_id)
+    if space_id is not None:
+        await _master(request, "GET_SPACE", {"spaceId": space_id, "includeUnregistered": True}, "USER")
+        visible = {space_id}
+    else:
+        spaces = await _all_master(request, "LIST_SPACES", {"includeUnregistered": True}, "USER")
+        visible = {space["spaceId"] for space in spaces if _scope_allows(permission, space)}
     with _session() as db:
-        reservation_query = select(Reservation).where(
+        reservations_in_scope = select(Reservation).where(Reservation.space_id.in_(visible))
+        if input.seatId:
+            reservations_in_scope = reservations_in_scope.where(Reservation.seat_id == input.seatId)
+        reservation_query = reservations_in_scope.where(
             Reservation.start_time >= start,
             Reservation.start_time < end,
         )
-        if input.spaceId:
-            reservation_query = reservation_query.where(Reservation.space_id == input.spaceId)
-        if input.seatId:
-            reservation_query = reservation_query.where(Reservation.seat_id == input.seatId)
         reservations = list(db.scalars(reservation_query.order_by(
             Reservation.start_time, Reservation.reservation_id
         )).all())
-        limit_rows = list(db.scalars(select(LimitAggregate).where(
-            LimitAggregate.state == "ACTIVE"
+        active = list(db.scalars(reservations_in_scope.where(
+            Reservation.status.in_(ACTIVE_RESERVATION_STATUSES),
+            _overlap(Reservation.start_time, Reservation.end_time, start, end),
         )).all())
-    space_ids = {item.space_id for item in reservations} | {item.space_id for item in limit_rows}
-    if input.spaceId:
-        space_ids.add(input.spaceId)
-    spaces = {space_id: await _master(request, "GET_SPACE", {"spaceId": space_id}, "USER")
-              for space_id in sorted(space_ids)}
-    if input.spaceId is None:
-        reservations = [item for item in reservations if _scope_allows(permission, spaces[item.space_id])]
-        limit_rows = [item for item in limit_rows if _scope_allows(permission, spaces[item.space_id])]
+        limit_rows = list(db.scalars(select(LimitAggregate).where(
+            LimitAggregate.state == "ACTIVE", LimitAggregate.space_id.in_(visible),
+        )).all())
     reservation_items = [_reservation_out(item) for item in reservations]
     signature = input.model_dump(mode="json", exclude={"limit", "cursor"})
     reservation_page = _page(reservation_items, input.limit, input.cursor, signature)
     limits: list[dict] = []
-    for reservation in reservations:
-        if reservation.status in ACTIVE_RESERVATION_STATUSES and _aware(reservation.start_time) < end and _aware(reservation.end_time) > start:
-            limits.append({
-                "source": "M1", "businessId": reservation.reservation_id, "spaceId": reservation.space_id,
-                "seatId": reservation.seat_id, "startTime": format_time(_aware(reservation.start_time)),
-                "endTime": format_time(_aware(reservation.end_time)), "state": "ACTIVE", "sourceVersion": None,
-            })
+    for reservation in active:
+        limits.append({
+            "source": "M1", "businessId": reservation.reservation_id, "spaceId": reservation.space_id,
+            "seatId": reservation.seat_id, "startTime": format_time(_aware(reservation.start_time)),
+            "endTime": format_time(_aware(reservation.end_time)), "state": "ACTIVE", "sourceVersion": None,
+        })
     for item in limit_rows:
         applies = item.source == "M3" or (
             item.start_time is not None and item.end_time is not None
             and _aware(item.start_time) < end and _aware(item.end_time) > start
         )
-        if applies and (input.spaceId is None or item.space_id == input.spaceId):
+        if applies:
             limits.append({
                 "source": item.source, "businessId": item.business_id, "spaceId": item.space_id,
                 "seatId": None,
