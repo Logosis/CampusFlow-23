@@ -34,6 +34,8 @@
 <header>
   <h1>自习座位预约</h1>
   <p>查询开放座位、预约、签到，并查看你的完整预约记录。</p>
+  <p id="admin-entry" hidden><a href="./admin.html" style="color:inherit">系统配置与角色权限<span id="facilities-entry" hidden> · 自习室管理</span></a></p>
+  <p id="usage-entry" hidden><a href="./usage.html" style="color:inherit">预约运营统计</a></p>
 </header>
 <main>
   <div id="notice" role="status"></div>
@@ -41,69 +43,47 @@
     <h2>查找座位</h2>
     <form id="search-form">
       <label>教室编号（可省）<input name="spaceId" placeholder="例如 sp-school"></label>
-      <label>插座类型<select name="socketTag"><option value="">不限</option><option>FIXED</option><option>RAIL</option></select></label>
-      <label>开始时间<input name="startTime" type="datetime-local"></label>
-      <label>结束时间<input name="endTime" type="datetime-local"></label>
+      <label>插座类型<select name="socketTag"><option value="">不限</option><option value="FIXED">固定插座</option><option value="RAIL">导轨插座</option></select></label>
+      <label>开始时间（北京时间）<input name="startTime" type="datetime-local"></label>
+      <label>结束时间（北京时间）<input name="endTime" type="datetime-local"></label>
       <button>搜索</button>
     </form>
     <div id="search-results" class="cards" style="margin-top:16px"></div>
+    <button type="button" class="secondary" id="more-seats" hidden>更多座位</button>
+  </section>
+  <section id="pending-booking" hidden>
+    <h2>预约结果待确认</h2>
+    <p id="pending-booking-info"></p>
+    <button type="button" id="retry-booking">用原请求重试预约</button>
   </section>
   <section>
     <h2>签到</h2>
     <form id="checkin-form">
       <label>预约编号<input name="reservationId" required></label>
       <label>屏幕动态码<input name="token" required></label>
-      <label>当前版本<input name="expectedVersion" type="number" min="1" required></label>
       <button>确认签到</button>
     </form>
   </section>
   <section>
     <div class="toolbar"><h2 style="margin-right:auto">我的预约</h2><button id="refresh" class="secondary">刷新</button></div>
+    <form id="history-form">
+      <label>预约状态<select name="status"><option value="">不限</option><option value="RESERVED">待签到</option><option value="CHECKED_IN">已签到</option><option value="ENDED">已结束</option><option value="CANCELLED_NO_SHOW">未签到取消</option><option value="CANCELLED_MAINTENANCE">维修取消</option></select></label>
+      <label>筛选起点（北京时间）<input name="startTime" type="datetime-local"></label>
+      <label>筛选终点（北京时间）<input name="endTime" type="datetime-local"></label>
+      <button>筛选</button>
+    </form>
     <div id="history" class="cards"></div>
+    <button type="button" class="secondary" id="more-history" hidden>更多预约</button>
+  </section>
+  <section id="rebook-section" hidden>
+    <h2>重新预约 <span id="rebook-seat"></span></h2>
+    <form id="rebook-form">
+      <label>新开始时间（北京时间）<input name="startTime" type="datetime-local" required></label>
+      <label>新结束时间（北京时间）<input name="endTime" type="datetime-local" required></label>
+      <button data-booking>提交新预约</button>
+    </form>
   </section>
 </main>
-<script type="module">
-  import { api, getCredential } from "../shared/auth.js";
-  if (!getCredential()) location.replace("/login.html");
-  const notice = document.querySelector("#notice");
-  const show = (message, error=false) => { notice.textContent=message; notice.className=error?"error":""; notice.style.display="block"; };
-  const iso = value => value ? new Date(value).toISOString() : undefined;
-  const requestId = () => crypto.randomUUID();
-  const run = async action => { try { return await action(); } catch (error) { show(`${error.code || "UNAVAILABLE"}: ${error.message}`, true); throw error; } };
-  function reservationCard(item) {
-    const card=document.createElement("div"); card.className="card";
-    const meta=document.createElement("div"); meta.className="meta";
-    const title=document.createElement("strong"); title.textContent=`${item.seatId} · ${item.status}`;
-    const time=document.createElement("span"); time.className="muted"; time.textContent=`${new Date(item.startTime).toLocaleString()} — ${new Date(item.endTime).toLocaleString()}`;
-    const id=document.createElement("span"); id.className="muted"; id.textContent=`${item.reservationId} · v${item.version}`;
-    meta.append(title,time,id); card.append(meta); return card;
-  }
-  async function loadHistory() {
-    const data=await run(()=>api("m1","get_my_reservations",{limit:100}));
-    const host=document.querySelector("#history"); host.replaceChildren(...data.items.map(reservationCard));
-    if (!data.items.length) host.textContent="暂无预约记录";
-  }
-  document.querySelector("#search-form").addEventListener("submit", async event => {
-    event.preventDefault(); const raw=Object.fromEntries(new FormData(event.currentTarget));
-    const input={limit:100}; for (const key of ["spaceId","socketTag"]) if(raw[key]) input[key]=raw[key];
-    if(raw.startTime || raw.endTime){ input.startTime=iso(raw.startTime); input.endTime=iso(raw.endTime); }
-    const data=await run(()=>api("m1","search_seats",input)); const host=document.querySelector("#search-results"); host.replaceChildren();
-    for(const item of data.items){ const card=document.createElement("div"); card.className="card"; const meta=document.createElement("div"); meta.className="meta";
-      const title=document.createElement("strong"); title.textContent=`${item.space.name} · ${item.seat.seatCode}`;
-      const detail=document.createElement("span"); detail.className="muted"; detail.textContent=`${item.space.location} · ${item.seat.socketTags.join(" / ") || "无插座标记"} · ${item.reason}`;
-      const button=document.createElement("button"); button.textContent="预约"; button.disabled=item.available!==true;
-      button.addEventListener("click",async()=>{ const body={seatId:item.seat.seatId,startTime:input.startTime,endTime:input.endTime,requestId:requestId()};
-        try { const result=await run(()=>api("m1","reserve_seat",body)); show(`预约成功：${result.reservationId}`); await loadHistory(); }
-        catch(error){ if(error.code==="UNAVAILABLE") localStorage.setItem("campusflow.m1.pendingReservation",JSON.stringify(body)); }
-      }); meta.append(title,detail); card.append(meta,button); host.append(card); }
-    if(!data.items.length) host.textContent="没有符合条件的座位";
-  });
-  document.querySelector("#checkin-form").addEventListener("submit",async event=>{ event.preventDefault(); const raw=Object.fromEntries(new FormData(event.currentTarget));
-    const body={reservationId:raw.reservationId,token:raw.token,expectedVersion:Number(raw.expectedVersion),requestId:requestId()};
-    const result=await run(()=>api("m1","check_in",body)); show(`签到成功：${result.reservationId}`); await loadHistory();
-  });
-  document.querySelector("#refresh").addEventListener("click",loadHistory);
-  loadHistory();
-</script>
+<script type="module" src="./student.js"></script>
 </body>
 </html>

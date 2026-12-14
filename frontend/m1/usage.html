@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CampusFlow · 预约运营统计</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, "Microsoft YaHei", sans-serif; color: #152238; background: #f3f6fb; }
+    main { width: min(56rem, 94vw); margin: 2rem auto; }
+    section, form { background: white; border: 1px solid #dbe3ef; border-radius: 12px; padding: 1rem; margin: 1rem 0; }
+    form { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; }
+    label { display: grid; gap: .25rem; } button, input { font: inherit; padding: .4rem .6rem; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: .5rem; border-bottom: 1px solid #dbe3ef; overflow-wrap: anywhere; }
+    .scroll { overflow-x: auto; } [hidden] { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <a href="./">返回自习座位预约</a>
+  <h1>预约运营统计</h1>
+  <p id="status" role="status"></p>
+  <form id="usage-form" hidden>
+    <label>开始时间（北京时间）<input name="startTime" type="datetime-local" required></label>
+    <label>结束时间（北京时间）<input name="endTime" type="datetime-local" required></label>
+    <label>教室编号（可省）<input name="spaceId"></label>
+    <label>座位编号（可省）<input name="seatId"></label>
+    <button>查询</button>
+  </form>
+  <section id="usage-result" hidden>
+    <h2>预约明细</h2>
+    <p id="totals"></p>
+    <div class="scroll"><table><thead><tr><th>教室与座位</th><th>预约编号</th><th>时段</th><th>状态</th><th>签到时间</th></tr></thead>
+      <tbody id="reservations"></tbody></table></div>
+    <button type="button" id="more" hidden>更多预约</button>
+    <h2>有效限制</h2>
+    <ul id="limits"></ul>
+  </section>
+</main>
+<script type="module" src="./usage.js"></script>
+</body>
+</html>

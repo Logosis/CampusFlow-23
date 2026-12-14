@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CampusFlow · 系统配置与角色权限</title>
+  <style>
+    :root { font-family: system-ui, "Microsoft YaHei", sans-serif; color: #152238; background: #f3f6fb; color-scheme: light; }
+    body { margin: 0; }
+    header { padding: 24px max(4vw, 20px); background: #174763; color: white; }
+    header a { color: inherit; }
+    h1 { margin: 10px 0 0; font-size: clamp(22px, 4vw, 30px); }
+    h2, h3 { margin: 0 0 12px; }
+    main { width: min(920px, 92vw); margin: 24px auto 56px; display: grid; gap: 16px; }
+    section, #status { background: white; border: 1px solid #dbe3ef; border-radius: 12px; padding: 18px; }
+    fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+    form, .stack { display: grid; gap: 12px; }
+    form { margin-top: 12px; }
+    label { display: grid; gap: 5px; }
+    input, select, button, textarea { box-sizing: border-box; max-width: 100%; font: inherit; color: inherit; padding: 7px 10px; border-radius: 6px; border: 1px solid #a8b8c9; }
+    textarea { width: 100%; resize: vertical; }
+    button { background: white; cursor: pointer; }
+    button.primary { background: #0f665e; color: white; border-color: #0f665e; }
+    button:disabled { opacity: .55; cursor: default; }
+    .row { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+    .row label { flex: 1 1 155px; }
+    .entries { overflow-wrap: anywhere; display: flex; gap: 8px; flex-wrap: wrap; }
+    .note { margin: 0; color: #47576d; }
+    #status { margin: 0; position: sticky; top: 8px; z-index: 1; }
+    #status[data-error="true"] { border-color: #b14747; color: #801a1a; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<header>
+  <a href="./">返回自习座位预约</a>
+  <h1>系统配置与角色权限</h1>
+</header>
+<main>
+  <p id="status" role="status" aria-live="polite">正在检查当前权限…</p>
+  <section id="pending-panel" hidden>
+    <h2>有一项操作结果待确认</h2>
+    <p id="pending-details"></p>
+    <button type="button" id="retry" class="primary">用原请求重试</button>
+  </section>
+  <section id="config-panel" hidden>
+    <h2>系统配置</h2>
+    <fieldset class="stack" id="config-controls">
+      <div class="row">
+        <label>配置归属<select id="config-owner"></select></label>
+        <button type="button" id="load-config">读取当前配置</button>
+      </div>
+      <p id="config-version" class="note" hidden></p>
+      <form id="config-form" hidden>
+        <div class="stack" id="config-fields"></div>
+        <div><button class="primary" id="save-config">保存配置</button></div>
+      </form>
+    </fieldset>
+  </section>
+  <section id="roles-panel" hidden>
+    <h2>角色和授权</h2>
+    <fieldset class="stack" id="role-controls">
+      <div class="row">
+        <button type="button" id="list-roles">查询角色</button>
+        <button type="button" id="more-roles" hidden>更多角色</button>
+        <button type="button" id="new-role">新建角色</button>
+      </div>
+      <div id="role-list" class="entries"></div>
+      <form id="role-form" hidden>
+        <h3 id="role-title"></h3>
+        <div class="row">
+          <label>角色名称<input id="role-name" required></label>
+          <label id="role-state-field">角色状态<select id="role-state"><option value="ACTIVE">启用</option><option value="DISABLED">停用</option></select></label>
+        </div>
+        <div class="stack" id="grants"></div>
+        <datalist id="permission-codes"></datalist>
+        <div class="row">
+          <button type="button" id="add-grant">添加一项权限</button>
+          <button class="primary" id="save-role">保存角色</button>
+        </div>
+      </form>
+    </fieldset>
+  </section>
+  <section id="users-panel" hidden>
+    <h2>为用户分配角色</h2>
+    <fieldset class="stack" id="user-controls">
+      <div class="row">
+        <button type="button" id="list-users">查询用户</button>
+        <button type="button" id="more-users" hidden>更多用户</button>
+      </div>
+      <div id="user-list" class="entries"></div>
+      <form id="user-roles-form" hidden>
+        <h3 id="user-roles-title"></h3>
+        <div id="assigned-roles" class="stack"></div>
+        <div class="row" id="assignment-controls">
+          <label>要添加的角色<select id="assign-role"></select></label>
+          <button type="button" id="add-role">添加角色</button>
+          <button id="save-user-roles" class="primary">保存用户角色</button>
+        </div>
+      </form>
+    </fieldset>
+  </section>
+  <section id="facilities-panel" hidden>
+    <h2>自习室、座位与开放时间</h2>
+    <fieldset class="stack" id="facilities-controls">
+      <div class="row">
+        <button id="list-spaces" type="button">查询教室</button>
+        <button id="more-spaces" type="button" hidden>更多教室</button>
+        <button id="new-space" type="button" hidden>登记教室</button>
+      </div>
+      <div id="space-list" class="entries"></div>
+      <form id="space-form" hidden>
+        <h3 id="space-title"></h3>
+        <div class="row">
+          <label>教室名称<input name="name" required maxlength="2000"></label>
+          <label>位置<input name="location" required maxlength="2000"></label>
+          <label>归属<select name="ownerKind"><option value="SCHOOL">学校</option><option value="DEPARTMENT">院系</option></select></label>
+          <label id="space-department">院系编号<input name="departmentId" list="department-options"></label>
+          <datalist id="department-options"></datalist>
+        </div>
+        <div class="row">
+          <label><span><input name="isStudyRoom" type="checkbox"> 自习室</span></label>
+          <label><span><input name="enabled" type="checkbox"> 启用教室</span></label>
+        </div>
+        <div class="row">
+          <button id="save-space" class="primary">保存教室</button>
+          <button id="unregister-space" type="button">注销教室</button>
+        </div>
+      </form>
+      <div class="stack" id="space-tools" hidden>
+        <div class="row">
+          <button id="list-seats" type="button">查询座位</button>
+          <button id="more-seats" type="button" hidden>更多座位</button>
+          <button id="new-seat" type="button">登记座位</button>
+          <button id="load-opening" type="button">读取开放时间</button>
+        </div>
+        <div id="seat-list" class="entries"></div>
+        <form id="seat-form" hidden>
+          <h3 id="seat-title"></h3>
+          <div class="row">
+            <label>座位号<input name="seatCode" required></label>
+            <label><span><input name="enabled" type="checkbox"> 启用座位</span></label>
+            <label><span><input name="fixed" type="checkbox"> 固定插座</span></label>
+            <label><span><input name="rail" type="checkbox"> 导轨插座</span></label>
+          </div>
+          <div class="row">
+            <button id="save-seat" class="primary">保存座位</button>
+            <button id="unregister-seat" type="button">注销座位</button>
+          </div>
+        </form>
+        <form id="opening-form" hidden>
+          <h3>开放时间（北京时间）</h3>
+          <p class="note">移除全部时段后保存，可关闭该教室的预约。</p>
+          <div id="opening-ranges" class="stack"></div>
+          <div class="row">
+            <button id="add-opening" type="button">添加时段</button>
+            <button id="save-opening" class="primary">保存开放时间</button>
+          </div>
+        </form>
+      </div>
+    </fieldset>
+  </section>
+</main>
+<script type="module" src="./admin.js"></script>
+</body>
+</html>

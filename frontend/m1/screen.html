@@ -10,14 +10,41 @@
 </head>
 <body><main>
   <h1>教室签到动态码</h1>
-  <form id="room-form"><input name="spaceId" placeholder="教室编号" required><button>显示</button></form>
+  <form id="room-form"><input name="spaceId" aria-label="教室编号" placeholder="教室编号" required><button>显示</button></form>
   <div id="token" class="token">—</div><div id="meta" class="meta">请输入本屏幕账号授权范围内的教室编号</div><div id="error"></div>
 </main>
 <script type="module">
   import { api, getCredential } from "../shared/auth.js";
+  import { formatCampusTime } from "./campus-time.js";
   if(!getCredential()) location.replace("/login.html");
-  let current=null;
-  async function refresh(){ if(!current)return; try{const data=await api("m1","get_check_in_code",{spaceId:current}); document.querySelector("#token").textContent=data.token; document.querySelector("#meta").textContent=`${data.spaceId} · 校园日期 ${data.date} · ${new Date(data.expiresAt).toLocaleString()} 失效`; document.querySelector("#error").textContent="";}catch(error){document.querySelector("#error").textContent=`${error.code||"UNAVAILABLE"}: ${error.message}`;}}
-  document.querySelector("#room-form").addEventListener("submit",event=>{event.preventDefault();current=new FormData(event.currentTarget).get("spaceId").trim();refresh();});
-  setInterval(refresh,60000);
+  const token = document.querySelector("#token"), meta = document.querySelector("#meta");
+  const status = document.querySelector("#error");
+  let current, revision = 0, refreshTimer;
+  async function refresh() {
+    clearTimeout(refreshTimer);
+    const attempt = ++revision;
+    token.textContent = "—";
+    meta.textContent = current + " · 正在读取动态码";
+    status.textContent = "";
+    let next = 60000;
+    try {
+      const data = await api("m1", "get_check_in_code", { spaceId: current });
+      if (attempt !== revision) return;
+      const remaining = Date.parse(data.expiresAt) - Date.now();
+      if (remaining <= 0) throw new Error("签到码已失效，请等待更新。");
+      token.textContent = data.token;
+      meta.textContent = data.spaceId + " · 校园日期 " + data.date + " · " + formatCampusTime(data.expiresAt) + " 失效（北京时间）";
+      next = Math.min(60000, remaining);
+    } catch (error) {
+      if (attempt !== revision) return;
+      meta.textContent = current;
+      status.textContent = error.message;
+    }
+    if (attempt === revision) refreshTimer = setTimeout(refresh, next);
+  }
+  document.querySelector("#room-form").addEventListener("submit", event => {
+    event.preventDefault();
+    current = new FormData(event.currentTarget).get("spaceId").trim();
+    if (current) void refresh();
+  });
 </script></body></html>
