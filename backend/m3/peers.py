@@ -35,8 +35,11 @@ async def permission(code, request, space_id=None, *, required=True, global_scop
 
 
 async def get_space(space_id, request=None):
-    return checked(Space, await peer('d', 'query_master',
+    space = checked(Space, await peer('d', 'query_master',
         {'operation': 'GET_SPACE', 'spaceId': space_id, 'includeUnregistered': True}, request))
+    if space['spaceId'] != space_id:
+        raise ApiError('UNAVAILABLE', '教室资料与请求的教室编号不一致')
+    return space
 
 
 async def collect(target, function, body, model, request=None):

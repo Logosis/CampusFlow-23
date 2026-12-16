@@ -117,3 +117,45 @@ def test_permission_subject_and_people_contract_mismatch_are_unavailable(call, p
     peers_double.responses['d', 'query_people'] = dict(items=[dict(userId='u-student1', displayName='student1',
         departmentId='dep-cs', accountStatus='ACTIVE', eligible=True, matchedPermissionCodes=[])], nextCursor=None)
     call('get_dispatch_candidates', {'workOrderId': w['workOrderId']}, 'dispatcher', status=503)
+
+
+def test_reporting_disabled_study_room_and_required_fields(call, peers_double):
+    peers_double.spaces[0]['enabled'] = False
+    location = call('get_report_locations', {'spaceId': 'sp-school'})['items'][0]
+    assert location['spaceId'] == 'sp-school' and not location['enabled']
+    body = dict(spaceId='sp-school', faultLocation='靠窗第三排', description='插座松动', requestId='retry')
+    for field in ('spaceId', 'faultLocation', 'description'):
+        call('report_fault', {k: v for k, v in body.items() if k != field}, status=422)
+    first = call('report_fault', body)
+    assert first['workOrder']['status'] == 'WAITING_ASSIGNMENT'
+    assert call('report_fault', body)['workOrder']['workOrderId'] == first['workOrder']['workOrderId']
+    assert not any(target == 'm1' for target, *_ in peers_double.calls)
+
+
+def test_get_space_must_match_the_authorized_room(call, peers_double):
+    peers_double.grants['student1'] = []
+    peers_double.grant('student1', 'm3.work_order.report', {'type': 'SPACE', 'id': 'sp-school'})
+    peers_double.responses['d', 'query_master'] = peers_double.spaces[1]
+    assert call('report_fault', dict(spaceId='sp-school', faultLocation='灯', description='不亮',
+                requestId='wrong-room'), status=503)['code'] == 'UNAVAILABLE'
+    assert call('get_report_locations', {'spaceId': 'sp-school'}, status=503)['code'] == 'UNAVAILABLE'
+    assert call('get_work_orders', {'view': 'MANAGED'}, token='admin')['items'] == []
+    assert not any(fn == 'audit' for _, fn, *_ in peers_double.calls)
+
+
+def test_dispatch_rechecks_candidate_after_listing_and_notifies_once(call, peers_double):
+    w = report(call)['workOrder']
+    key = {'workOrderId': w['workOrderId']}
+    assert 'u-technician' in {p['userId'] for p in call('get_dispatch_candidates', key, 'dispatcher')['items']}
+    body = key | dict(assigneeId='u-technician', expectedVersion=1, requestId='dispatch-first')
+    peers_double.users['technician']['accountStatus'] = 'DISABLED'
+    call('dispatch_order', body, 'dispatcher', status=403)
+    assert call('get_dispatch_tasks', key, 'dispatcher')['items'][0]['workOrder'] == w
+    assert not peers_double.notifications
+    peers_double.users['technician']['accountStatus'] = 'ACTIVE'
+    success = call('dispatch_order', body, 'dispatcher')
+    assert call('dispatch_order', body, 'dispatcher') == success
+    sends = [b for _, fn, b, *_ in peers_double.calls if fn == 'send_notification']
+    assert len(sends) == 1 and sends[0]['kind'] == 'M3_ASSIGNED'
+    assert set(sends[0]['recipientUserIds']) == {'u-technician', 'u-student1'}
+    assert not any(target == 'm1' for target, *_ in peers_double.calls)
