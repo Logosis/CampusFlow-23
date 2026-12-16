@@ -115,3 +115,59 @@ def test_overdue_statistics_include_expired_stage_before_polling(call, now, peer
     now[0] += timedelta(hours=25)
     result = call('get_maintenance_stats', body, 'admin')
     assert result['totalCount'] == 2 and result['overdueCount'] == 1  # early cancellation cannot age into overdue
+
+
+def test_progress_filters_internal_records_and_preserves_reporter_evaluation(call, now):
+    asyncio.run(seed_async())
+    w = assigned(call)
+    w = mutate(call, 'start_repair', w, 'technician')['workOrder']
+    now[0] += timedelta(hours=25)
+    asyncio.run(worker.tick())
+    first = mutate(call, 'submit_completion', w, 'technician', summary='第一次检修')
+    returned = mutate(call, 'submit_acceptance', first['workOrder'], 'inspector',
+                      completionId=first['recordId'], decision='FAIL', comment='内部复检意见')
+    key = {'workOrderId': w['workOrderId']}
+    assert call('get_work_orders', {'view': 'ASSIGNED'}, 'technician')['items'] == [returned['workOrder']]
+    public = call('get_work_order', key)
+    assert [e['type'] for e in public['timeline']] == ['REPORT', 'DISPATCH', 'REPAIR', 'COMPLETE', 'RETURN']
+    assert all(not public['detail'][k] for k in ('assignments', 'completions', 'acceptances', 'escalations'))
+    assert '内部复检意见' not in str(public) and 'u-supervisor' not in str(public)
+    managed = call('get_work_order', key, 'admin')
+    assert managed['detail']['acceptances'][0]['comment'] == '内部复检意见'
+    assert 'u-supervisor' in managed['detail']['escalations'][0]['recipientUserIds']
+    second = mutate(call, 'submit_completion', returned['workOrder'], 'technician', summary='二次检修')
+    mutate(call, 'submit_acceptance', second['workOrder'], 'inspector',
+           completionId=second['recordId'], decision='PASS')
+    assert len(call('get_work_tasks', {'purpose': 'EVALUATION'})['items']) == 1
+    call('submit_evaluation', key | dict(content='已恢复', requestId='rated'))
+    assert not call('get_work_tasks', {'purpose': 'EVALUATION'})['items']
+    mine = call('get_work_order', key)['detail']
+    assert [r['content'] for r in mine['evaluations']] == ['已恢复']
+    call('get_work_order', key, 'student2', status=403)
+
+
+def test_stats_use_report_window_and_include_waiting_and_rework(call, now):
+    start = now[0]
+    w = assigned(call)
+    now[0] += timedelta(hours=1)
+    w = mutate(call, 'start_repair', w, 'technician')['workOrder']
+    now[0] += timedelta(hours=1)
+    first = mutate(call, 'submit_completion', w, 'technician', summary='第一次检修')
+    now[0] += timedelta(hours=1)
+    returned = mutate(call, 'submit_acceptance', first['workOrder'], 'inspector',
+                      completionId=first['recordId'], decision='FAIL')
+    now[0] += timedelta(hours=1)
+    second = mutate(call, 'submit_completion', returned['workOrder'], 'technician', summary='二次检修')
+    now[0] += timedelta(hours=1)
+    mutate(call, 'submit_acceptance', second['workOrder'], 'inspector',
+           completionId=second['recordId'], decision='PASS')
+    report(call)  # Exactly at the exclusive end.
+    window = {'startTime': start.isoformat(), 'endTime': now[0].isoformat()}
+    stats = call('get_maintenance_stats', window, 'admin')
+    assert stats['totalCount'] == stats['statusCounts']['ACCEPTED'] == stats['sampleCount'] == 1
+    assert stats['averageRepairSeconds'] == 4 * 3600
+    assert len(call('get_work_orders', window | {'view': 'MANAGED'}, 'admin')['items']) == 1
+    following = call('get_maintenance_stats', dict(startTime=now[0].isoformat(),
+                     endTime=(now[0] + timedelta(hours=1)).isoformat()), 'admin')
+    assert following['totalCount'] == following['statusCounts']['WAITING_ASSIGNMENT'] == 1
+    assert following['sampleCount'] == 0 and following['averageRepairSeconds'] is None

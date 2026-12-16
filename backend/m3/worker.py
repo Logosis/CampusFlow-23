@@ -23,6 +23,18 @@ def _notification(result, payload):
     return value
 
 
+def _release_version(payload):
+    if payload['action'] != 'REPAIR':
+        return None
+    with db.sessions()() as session:
+        order = db.get_order(session, payload['businessId'])
+        if order.status == 'ACCEPTED':
+            latest = db.latest_seat(session, order)
+            if latest and latest.payload['action'] == 'RELEASE':
+                return latest.payload['sourceVersion']
+    return None
+
+
 def _limit(result, payload, *, writing=False):
     value = peers.checked(LimitResult, result)
     if (value['source'] != 'M3' or value['businessId'] != payload['businessId']
@@ -32,15 +44,26 @@ def _limit(result, payload, *, writing=False):
     if writing and value['requestStatus'] != 'SUCCESS':
         raise ApiError('UNAVAILABLE', '写回未确认原请求成功')
     limit = value['currentLimit']
+    maximum = value['maxProcessedVersion']
     if limit and (limit['source'] != 'M3' or limit['businessId'] != payload['businessId']
-                  or limit['spaceId'] != payload['spaceId']):
+                  or limit['spaceId'] != payload['spaceId'] or value['spaceId'] != limit['spaceId']
+                  or limit['startTime'] is not None or limit['endTime'] is not None
+                  or maximum is None or limit['sourceVersion'] > maximum):
         raise ApiError('UNAVAILABLE', '限制记录与本工单不一致')
-    if value['requestStatus'] == 'SUCCESS' and (
-            value['maxProcessedVersion'] is None or value['maxProcessedVersion'] < payload['sourceVersion']):
-        raise ApiError('UNAVAILABLE', '成功回执缺少已处理版本')
-    if writing and (limit is None or limit['sourceVersion'] != payload['sourceVersion']
-                    or limit['state'] != ('ACTIVE' if payload['action'] == 'REPAIR' else 'RELEASED')):
-        raise ApiError('UNAVAILABLE', '写回缺少本次操作的限制状态')
+    version = payload['sourceVersion']
+    # S11 may show a newer release, but it must correspond to this order's
+    # actual acceptance, never a future version invented by a bad response.
+    if limit and limit['sourceVersion'] > version and (
+            writing or limit['state'] != 'RELEASED' or limit['sourceVersion'] != _release_version(payload)):
+        raise ApiError('UNAVAILABLE', '较新限制与本工单的解除记录不一致')
+    if value['requestStatus'] == 'SUCCESS':
+        if limit is None or limit['sourceVersion'] < version:
+            raise ApiError('UNAVAILABLE', '成功回执缺少对应版本的限制记录')
+        # S11 can confirm a past REPAIR while showing a newer RELEASE as current.
+        if limit['sourceVersion'] == version:
+            expected = 'ACTIVE' if payload['action'] == 'REPAIR' else 'RELEASED'
+            if limit['state'] != expected:
+                raise ApiError('UNAVAILABLE', '限制状态与本次操作不一致')
     return value
 
 
@@ -64,6 +87,18 @@ def _claim(job_id):
         if job.lease_until and job.lease_until > now:
             return None
         previous = job.status
+        if job.kind == 'SEAT' and job.payload['action'] == 'REPAIR':
+            if previous == 'PENDING' and db.get_order(session, job.work_order_id).status == 'ACCEPTED':
+                job.message = '工单已验收，原下架请求未发送且不会补发'
+                return None
+            current = (job.result or {}).get('currentLimit')
+            if (previous == 'UNKNOWN' and current and current['state'] == 'RELEASED'
+                    and current['sourceVersion'] > job.payload['sourceVersion']):
+                # S11 already proved the later release is in effect. Preserve
+                # the historical uncertainty without retrying a completed cycle.
+                latest = db.latest_seat(session, db.get_order(session, job.work_order_id))
+                if latest.payload['action'] == 'RELEASE' and latest.payload['sourceVersion'] == current['sourceVersion']:
+                    return None
         job.lease_until = now + timedelta(seconds=30)
         job.attempts += 1
         # Persist uncertainty BEFORE external mutation; process death must not make it unsent.
@@ -107,19 +142,24 @@ async def _process(claim):
                 job.payload, job.selector, job.status = payload, None, 'UNKNOWN'
             phase = 'write'
         if kind == 'SEAT':
+            result = None
             if phase == 'query':
                 result = _limit(await peers.peer('m1', 'get_room_limit', dict(source='M3',
                     businessId=payload['businessId'], requestId=payload['requestId'])), payload)
                 if result['requestStatus'] in ('SUCCESS', 'REJECTED'):
                     _finish(claim, result['requestStatus'], result, result['message'], True)
                     return False
-                # Do not replay an obsolete REPAIR after a higher-version RELEASE exists.
-                with db.sessions()() as session:
-                    w = db.get_order(session, payload['businessId'])
-                    newest = db.latest_seat(session, w)
-                    if newest.payload['sourceVersion'] > payload['sourceVersion']:
-                        _finish(claim, 'UNKNOWN', result, '旧请求结果未确认，已有更高版本限制请求', True)
-                        return True
+            # Acceptance may have committed since the worker acquired its lease.
+            release = _release_version(payload)
+            if release is not None:
+                if result is None:
+                    _finish(claim, 'PENDING', None, '工单已验收，原下架请求未发送且不会补发')
+                    return False
+                current = result['currentLimit']
+                settled = current is not None and current['state'] == 'RELEASED' and current['sourceVersion'] == release
+                message = '原下架结果未知，较新解除已生效' if settled else '原下架结果未知，等待核实较新解除'
+                _finish(claim, 'UNKNOWN', result, message, True)
+                return not settled
             phase = 'write'
             result = _limit(await peers.peer('m1', 'change_room_limit', payload), payload, writing=True)
             _finish(claim, 'SUCCESS', result, result['message'], True)
@@ -128,7 +168,7 @@ async def _process(claim):
                 try:
                     result = _notification(await peers.peer('d', 'get_notification', {'requestId': payload['requestId']}), payload)
                 except ApiError as exc:
-                    if exc.code != 'NOT_FOUND':
+                    if exc.code != 'NOT_FOUND' or claim['previous'] == 'ACCEPTED':
                         raise
                     # 仍可能有原请求在途；仅重放原受理请求，D负责去重，不是新发一封邮件。
                     phase = 'write'
@@ -164,7 +204,8 @@ async def _process(claim):
         return not rejected
     except Exception:
         # Never log peer payloads, credentials or database connection strings.
-        _finish(claim, 'UNKNOWN', None, '本地处理异常，等待原编号核实')
+        status = claim['previous'] if phase != 'write' else 'UNKNOWN'
+        _finish(claim, status, None, '本地处理异常，等待原编号核实')
         logger.error('M3 %s requestId=%s 本地处理异常', kind, payload['requestId'])
         raise
 

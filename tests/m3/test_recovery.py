@@ -281,3 +281,207 @@ def test_unconfigured_timeouts_fail_health_worker_until_seed(call):
         asyncio.run(worker.tick())
     asyncio.run(seed_async())
     asyncio.run(worker.tick())
+
+
+def pending_notification(call, peers_double, monkeypatch):
+    # Only change D's initial response. Its next lookup will show submitted deliveries.
+    original = peers_double.handler
+
+    def accepted_pending(request):
+        result = original(request)
+        if request.url.path.endswith('/d/send_notification'):
+            data = result.json()['data']
+            data['deliveries'] = [d | dict(status='PENDING', lastAttemptAt=None,
+                attemptCount=0, reason='QUEUED') for d in data['deliveries']]
+            return peers_double.ok(data)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(peers_double, 'handler', accepted_pending)
+        return assigned(call)
+
+
+def test_accepted_notification_survives_missing_delivery_lookup(call, peers_double, db_factory, monkeypatch):
+    w = pending_notification(call, peers_double, monkeypatch)
+    with db_factory() as session:
+        job = session.scalar(select(Outbox).where(Outbox.kind == 'NOTIFICATION'))
+        accepted = job.result
+        assert job.status == 'ACCEPTED' and all(d['status'] == 'PENDING' for d in accepted['deliveries'])
+    peers_double.fail['d', 'get_notification'] = 'NOT_FOUND'
+    peers_double.fail['d', 'send_notification'] = 'FORBIDDEN'
+    assert run_jobs(w['workOrderId'])
+    with db_factory() as session:
+        job = session.scalar(select(Outbox).where(Outbox.kind == 'NOTIFICATION'))
+        assert job.status == 'ACCEPTED' and job.result == accepted
+    assert len([b for _, fn, b, *_ in peers_double.calls if fn == 'send_notification']) == 1
+    del peers_double.fail['d', 'get_notification']
+    assert not run_jobs(w['workOrderId'])
+    with db_factory() as session:
+        job = session.scalar(select(Outbox).where(Outbox.kind == 'NOTIFICATION'))
+        assert all(d['status'] == 'SUBMITTED' for d in job.result['deliveries'])
+
+
+def test_reconciliation_checks_limit_state_and_version_without_losing_history(call, peers_double):
+    peers_double.fail['m1', 'change_room_limit'] = 'TRANSPORT'
+    started = mutate(call, 'start_repair', assigned(call), 'technician')
+    w, sync = started['workOrder'], started['seatSync']
+    limit = dict(source='M3', businessId=w['workOrderId'], spaceId=w['spaceId'], startTime=None,
+                 endTime=None, sourceVersion=sync['sourceVersion'], state='ACTIVE')
+    receipt = dict(source='M3', businessId=w['workOrderId'], spaceId=w['spaceId'],
+                   maxProcessedVersion=sync['sourceVersion'], queriedRequestId=sync['requestId'],
+                   requestStatus='SUCCESS', message='查询原下架记录', currentLimit=limit)
+
+    def latest():
+        return call('get_work_order', {'workOrderId': w['workOrderId']})['detail']['seatSync']
+
+    for inconsistent in [None, limit | {'state': 'RELEASED'}, limit | {'sourceVersion': 1},
+                         limit | {'sourceVersion': 10}, limit | {'startTime': w['createdAt']}]:
+        peers_double.responses['m1', 'get_room_limit'] = receipt | {'currentLimit': inconsistent}
+        assert run_jobs()
+        assert latest()['status'] == 'UNKNOWN' and latest()['checkedAt'] is None
+    peers_double.responses['m1', 'get_room_limit'] = receipt
+    assert not run_jobs()
+    assert latest()['status'] == 'SUCCESS' and latest()['result'] == receipt
+    assert len([b for _, fn, b, *_ in peers_double.calls if fn == 'change_room_limit']) == 1
+
+
+def test_unattempted_repair_never_sent_after_acceptance(call, peers_double, monkeypatch):
+    w = assigned(call)
+    async def interrupted(work_id):
+        # Crash window between the business commit and the first attempt to contact M1.
+        return True
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, 'process_jobs', interrupted)
+        started = mutate(call, 'start_repair', w, 'technician')
+        assert started['seatSync']['status'] == 'PENDING'
+        completed = mutate(call, 'submit_completion', started['workOrder'], 'technician', summary='修好')
+    accepted = mutate(call, 'submit_acceptance', completed['workOrder'], 'inspector',
+                      completionId=completed['recordId'], decision='PASS')
+    assert accepted['seatSync']['status'] == 'SUCCESS'
+    assert not run_jobs()
+    writes = [b['action'] for _, fn, b, *_ in peers_double.calls if fn == 'change_room_limit']
+    assert writes == ['RELEASE']
+    assert peers_double.limits[w['workOrderId']]['state'] == 'RELEASED'
+
+
+def test_timeout_scan_obeys_interval_and_preserves_active_limit(call, now, peers_double):
+    asyncio.run(seed_async())
+    cfg = call('get_timeout_config', {}, 'admin', source='m1')
+    assert cfg['checkIntervalSeconds'] == 60
+    assert {rule['timeoutSeconds'] for rule in cfg['rules']} == {86400}
+    call('update_timeout_config', dict(expectedVersion=cfg['version'], requestId='short',
+        checkIntervalSeconds=60, rules=[r | {'timeoutSeconds': 10} for r in cfg['rules']]),
+        'admin', source='m1')
+    w = mutate(call, 'start_repair', assigned(call), 'technician')['workOrder']
+    def escalations():
+        return call('get_work_order', {'workOrderId': w['workOrderId']}, 'admin')['detail']['escalations']
+    asyncio.run(worker.tick())
+    now[0] += timedelta(seconds=59)
+    asyncio.run(worker.tick())
+    assert not escalations()  # Due, but the next configured poll has not arrived.
+    for delta in (1, 60):
+        now[0] += timedelta(seconds=delta)
+        asyncio.run(worker.tick())
+        events = escalations()
+        assert len(events) == 1 and events[0]['stage'] == 'REPAIRING'
+        assert events[0]['cycle'] == 1 and events[0]['configVersion'] == 2
+        assert peers_double.limits[w['workOrderId']]['state'] == 'ACTIVE'
+    sends = [b for _, fn, b, *_ in peers_double.calls
+             if fn == 'send_notification' and b['kind'] == 'M3_TIMEOUT_ESCALATED']
+    assert len(sends) == 1 and sends[0]['recipientUserIds'] == ['u-admin', 'u-supervisor']
+
+
+def test_reconciliation_distinguishes_old_success_from_current_release(call, peers_double, monkeypatch):
+    import httpx
+    original = peers_double.handler
+    def lose_repair_receipt(request):
+        result = original(request)
+        if request.url.path.endswith('/m1/change_room_limit') and result.json()['data']['currentLimit']['state'] == 'ACTIVE':
+            raise httpx.ReadTimeout('lost', request=request)
+        return result
+
+    w = assigned(call)
+    request = dict(workOrderId=w['workOrderId'], expectedVersion=w['version'], requestId='start')
+    with monkeypatch.context() as patch:
+        patch.setattr(peers_double, 'handler', lose_repair_receipt)
+        peers_double.fail['m1', 'get_room_limit'] = 'UNAVAILABLE'
+        started = call('start_repair', request, 'technician')
+        assert started['seatSync']['status'] == 'UNKNOWN'
+        completed = mutate(call, 'submit_completion', started['workOrder'], 'technician', summary='完成')
+        accepted = mutate(call, 'submit_acceptance', completed['workOrder'], 'inspector',
+                          completionId=completed['recordId'], decision='PASS')
+    del peers_double.fail['m1', 'get_room_limit']
+    assert not run_jobs()
+    replay = call('start_repair', request, 'technician')['seatSync']
+    assert replay['status'] == 'SUCCESS' and replay['requestId'] == started['seatSync']['requestId']
+    assert replay['result']['currentLimit']['state'] == 'RELEASED'
+    assert replay['sourceVersion'] < replay['result']['currentLimit']['sourceVersion'] == accepted['seatSync']['sourceVersion']
+    assert [b['action'] for _, fn, b, *_ in peers_double.calls if fn == 'change_room_limit'] == ['REPAIR', 'RELEASE']
+
+
+def test_claimed_but_unsent_repair_rechecks_for_newer_release(call, peers_double, db_factory, monkeypatch):
+    w = assigned(call)
+    async def paused(work_id):
+        return True
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, 'process_jobs', paused)
+        started = mutate(call, 'start_repair', w, 'technician')
+        with db_factory() as session:
+            job_id = session.scalar(select(Outbox.id).where(Outbox.kind == 'SEAT'))
+        claim = worker._claim(job_id)
+        completed = mutate(call, 'submit_completion', started['workOrder'], 'technician', summary='完成')
+        mutate(call, 'submit_acceptance', completed['workOrder'], 'inspector',
+               completionId=completed['recordId'], decision='PASS')
+    # The worker resumes before M1 receives the release.
+    asyncio.run(worker._process(claim))
+    assert not run_jobs()
+    assert [b['action'] for _, fn, b, *_ in peers_double.calls if fn == 'change_room_limit'] == ['RELEASE']
+
+
+def test_unconfirmed_repair_does_not_fail_health_after_confirmed_release(call, peers_double, now):
+    asyncio.run(seed_async())
+    peers_double.fail['m1', 'change_room_limit'] = 'TRANSPORT'
+    first = mutate(call, 'start_repair', assigned(call), 'technician')
+    completed = mutate(call, 'submit_completion', first['workOrder'], 'technician', summary='完成')
+    del peers_double.fail['m1', 'change_room_limit']
+    accepted = mutate(call, 'submit_acceptance', completed['workOrder'], 'inspector',
+                      completionId=completed['recordId'], decision='PASS')
+    assert accepted['seatSync']['result']['currentLimit']['state'] == 'RELEASED'
+    asyncio.run(worker.tick())
+    before = len([1 for target, *_ in peers_double.calls if target == 'm1'])
+    now[0] += timedelta(seconds=5)
+    asyncio.run(worker.tick())
+    assert len([1 for target, *_ in peers_double.calls if target == 'm1']) == before
+    assert not worker._compensation_failed()
+
+
+def test_repair_cannot_be_reconciled_with_nonexistent_local_release(call, peers_double):
+    peers_double.fail['m1', 'change_room_limit'] = 'TRANSPORT'
+    result = mutate(call, 'start_repair', assigned(call), 'technician')
+    w, sync = result['workOrder'], result['seatSync']
+    impossible = dict(source='M3', businessId=w['workOrderId'], spaceId=w['spaceId'], startTime=None,
+                      endTime=None, state='RELEASED', sourceVersion=w['version'] + 1)
+    peers_double.responses['m1', 'get_room_limit'] = dict(source='M3', businessId=w['workOrderId'],
+        spaceId=w['spaceId'], queriedRequestId=sync['requestId'], requestStatus='SUCCESS',
+        maxProcessedVersion=impossible['sourceVersion'], currentLimit=impossible, message='解除')
+    assert run_jobs()
+    assert call('get_work_order', {'workOrderId': w['workOrderId']})['detail']['seatSync']['status'] == 'UNKNOWN'
+
+
+def test_unexpected_delivery_lookup_error_preserves_acceptance(call, peers_double, db_factory, monkeypatch):
+    import pytest
+    w = pending_notification(call, peers_double, monkeypatch)
+    original = peers_double.handler
+    def broken_lookup(request):
+        if request.url.path.endswith('/d/get_notification'):
+            raise RuntimeError('delivery lookup interrupted')
+        return original(request)
+    with monkeypatch.context() as patch:
+        patch.setattr(peers_double, 'handler', broken_lookup)
+        with pytest.raises(RuntimeError, match='lookup interrupted'):
+            run_jobs(w['workOrderId'])
+    with db_factory() as session:
+        job = session.scalar(select(Outbox).where(Outbox.kind == 'NOTIFICATION'))
+        assert job.status == 'ACCEPTED' and job.result and job.lease_until is None
+    assert not run_jobs()
+    assert len([b for _, fn, b, *_ in peers_double.calls if fn == 'send_notification']) == 1

@@ -210,3 +210,134 @@ def test_workers_contend_for_audit_without_duplicate_write(call, db_factory, pee
     calls = [c for c in peers_double.calls[before:] if c[1] == 'audit']
     assert [c[2]['operation'] for c in calls] == ['GET', 'APPEND']
     assert all(c[2]['requestId'] == request_id for c in calls)
+
+
+@pytest.mark.parametrize('query,token,permission', [
+    ('get_dispatch_tasks', 'dispatcher', 'm3.dispatch.manage'),
+    ('get_work_tasks', 'technician', 'm3.repair.manage'),
+    ('get_work_orders', 'student1', 'm3.work_order.read'),
+    ('get_maintenance_stats', 'admin', 'm3.statistics.read'),
+])
+def test_cancel_during_scope_lookup_does_not_return_old_stage(
+        query, token, permission, api, call, now, monkeypatch, peers_double):
+    """Delay only D's scope reply. Let a real cancellation commit while M3 waits."""
+    w = assigned(call) if query == 'get_work_tasks' else report(call)['workOrder']
+    inputs = {
+        'get_dispatch_tasks': {}, 'get_work_tasks': {'purpose': 'REPAIR'},
+        'get_work_orders': {'view': 'OWN'},
+        'get_maintenance_stats': {'startTime': now[0].isoformat(),
+                                  'endTime': (now[0] + timedelta(hours=1)).isoformat()},
+    }
+    entered, release = Event(), Event()
+    original = peers.peer
+
+    async def delay_scope(target, function, body, request=None):
+        result = await original(target, function, body, request)
+        if function == 'check_permission' and body.get('permissionCode') == permission and 'targetScope' in body:
+            entered.set()
+            assert release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(peers, 'peer', delay_scope)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(post, api.app, query, inputs[query], token)
+        try:
+            assert entered.wait(timeout=5)
+            cancelled = mutate(call, 'cancel_work_order', w, 'student1')['workOrder']
+        finally:
+            release.set()
+        result = response.result(timeout=5)
+    assert result.status_code == 200
+    data = result.json()['data']
+    if query == 'get_maintenance_stats':
+        assert data['totalCount'] == data['statusCounts']['CANCELLED'] == 1
+    else:
+        assert data['items'] == ([cancelled] if query == 'get_work_orders' else [])
+
+
+def test_dispatch_competition_records_only_the_winner(api, call, db_factory, peers_double):
+    w = report(call)['workOrder']
+    body = dict(workOrderId=w['workOrderId'], expectedVersion=1)
+    responses = locked_race(db_factory, [
+        lambda: post(api.app, 'dispatch_order', body | dict(assigneeId='u-admin', requestId='a'), 'admin'),
+        lambda: post(api.app, 'dispatch_order', body | dict(assigneeId='u-technician', requestId='b'), 'dispatcher'),
+    ], work_id=w['workOrderId'])
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    accepted = next(r.json()['data']['workOrder'] for r in responses if r.status_code == 200)
+    assert accepted['version'] == 2 and accepted['status'] == 'ASSIGNED'
+    with db_factory() as session:
+        assignments = list(session.scalars(select(Record).where(Record.kind == 'DISPATCH')))
+        assert len(assignments) == 1 and assignments[0].data['assigneeId'] == accepted['assigneeId']
+    sends = [b for _, fn, b, *_ in peers_double.calls if fn == 'send_notification']
+    assert len(sends) == 1 and accepted['assigneeId'] in sends[0]['recipientUserIds']
+
+
+@pytest.mark.parametrize('query,token,permission', [
+    ('get_dispatch_tasks', 'dispatcher', 'm3.dispatch.manage'),
+    ('get_work_orders', 'student1', 'm3.work_order.read'),
+    ('get_maintenance_stats', 'admin', 'm3.statistics.read'),
+])
+def test_new_room_during_scope_check_is_authorized_before_return(
+        query, token, permission, api, call, now, monkeypatch, peers_double):
+    first = report(call)['workOrder']
+    inputs = {'get_dispatch_tasks': {}, 'get_work_orders': {'view': 'OWN', 'status': 'WAITING_ASSIGNMENT'},
+              'get_maintenance_stats': {'startTime': now[0].isoformat(),
+                                        'endTime': (now[0] + timedelta(hours=1)).isoformat()}}
+    entered, release = Event(), Event()
+    original = peers.peer
+    checked = []
+
+    async def delay_first(target, function, body, request=None):
+        result = await original(target, function, body, request)
+        if function == 'check_permission' and body.get('permissionCode') == permission and 'targetScope' in body:
+            checked.append(body['targetScope']['id'])
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(peers, 'peer', delay_first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(post, api.app, query, inputs[query], token)
+        try:
+            assert entered.wait(timeout=5)
+            second = report(call, spaceId='sp-cs')['workOrder']
+            mutate(call, 'cancel_work_order', first, 'student1')
+        finally:
+            release.set()
+        result = response.result(timeout=5)
+    assert result.status_code == 200
+    assert 'sp-cs' in checked
+    data = result.json()['data']
+    if query == 'get_maintenance_stats':
+        assert data['totalCount'] == 2
+        assert data['statusCounts']['CANCELLED'] == data['statusCounts']['WAITING_ASSIGNMENT'] == 1
+    elif query == 'get_dispatch_tasks':
+        assert [d['workOrder'] for d in data['items']] == [second]
+    else:
+        assert data['items'] == [second]
+
+
+def test_cancel_while_dispatch_candidates_are_loading(api, call, monkeypatch):
+    w = report(call)['workOrder']
+    entered, release = Event(), Event()
+    original = peers.peer
+
+    async def delay_people(target, function, body, request=None):
+        result = await original(target, function, body, request)
+        if function == 'query_people':
+            entered.set()
+            assert release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(peers, 'peer', delay_people)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(post, api.app, 'get_dispatch_candidates',
+                               {'workOrderId': w['workOrderId']}, 'dispatcher')
+        try:
+            assert entered.wait(timeout=5)
+            mutate(call, 'cancel_work_order', w, 'student1')
+        finally:
+            release.set()
+        result = response.result(timeout=5)
+    assert result.status_code == 409 and result.json()['error']['code'] == 'CONFLICT'
