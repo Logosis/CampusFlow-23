@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager, contextmanager
 from sqlalchemy import select
 from backend.m3 import domain as db
 from backend.m3 import peers
@@ -87,6 +88,8 @@ async def candidates(request, input):
     if w.status != 'WAITING_ASSIGNMENT':
         raise ApiError('CONFLICT', '当前工单不在待派单阶段')
     people = await peers.people(w.space_id, 'DISPATCH', ['m3.repair.manage'], request)
+    if order_snapshot(w.id).status != 'WAITING_ASSIGNMENT':
+        raise ApiError('CONFLICT', '工单已变化，请刷新待派单列表')
     return paged(people, input, request, 'dispatch-candidates', lambda p: p['userId'])
 
 
@@ -143,14 +146,28 @@ def detail(session, w, *, internal=False, user_id=None, management=False):
     return output, timeline
 
 
+@contextmanager
+def read_snapshot():
+    # Read the order, its history and timers from one PostgreSQL snapshot. No
+    # connection or row lock is held while waiting for D to authorize the spaces.
+    with db.sessions()() as session:
+        session.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
+        yield session
+
+
+def task_query(input):
+    stmt = select(WorkOrder)
+    if input.workOrderId:
+        stmt = stmt.where(WorkOrder.id == input.workOrderId)
+    if input.spaceId:
+        stmt = stmt.where(WorkOrder.space_id == input.spaceId)
+    return stmt
+
+
 async def dispatch_tasks(request, input):
-    with db.sessions()() as session:
-        rows = list(session.scalars(select(WorkOrder).where(WorkOrder.status == 'WAITING_ASSIGNMENT')))
-    allowed = await allowed_space_ids(request, ['m3.dispatch.manage'], [w.space_id for w in rows])
-    with db.sessions()() as session:
-        rows = [w for w in rows if (not input.workOrderId or w.id == input.workOrderId)
-            and (not input.spaceId or w.space_id == input.spaceId)
-            and w.space_id in allowed]
+    stmt = task_query(input).where(WorkOrder.status == 'WAITING_ASSIGNMENT')
+    async with authorized_query(request, ['m3.dispatch.manage'], stmt) as (session, stmt):
+        rows = list(session.scalars(stmt))
         result = paged(rows, input, request, 'dispatch-tasks', lambda w: w.id)
         result['items'] = [detail(session, w, internal=True, management=True)[0] for w in result['items']]
         return result
@@ -250,60 +267,78 @@ async def mutate(request, input, function):
 async def work_tasks(request, input):
     codes = {'REPAIR': 'm3.repair.manage', 'ACCEPTANCE': 'm3.acceptance.manage', 'EVALUATION': 'm3.evaluation.create'}
     actor = user(request)
-    with db.sessions()() as session:
-        rows = list(session.scalars(select(WorkOrder)))
-    allowed = await allowed_space_ids(request, [codes[input.purpose]], [w.space_id for w in rows])
-    with db.sessions()() as session:
-        def visible(w):
-            if input.workOrderId and w.id != input.workOrderId or input.spaceId and w.space_id != input.spaceId:
-                return False
-            if w.space_id not in allowed:
-                return False
-            if input.purpose == 'REPAIR':
-                return w.assignee_id == actor and (bool(input.workOrderId) or w.status in ('ASSIGNED', 'REPAIRING'))
-            if input.purpose == 'ACCEPTANCE':
-                return w.assignee_id != actor and w.assignee_id is not None and (bool(input.workOrderId) or w.status == 'WAITING_ACCEPTANCE')
-            if w.reporter_id != actor or w.status != 'ACCEPTED':
-                return False
-            evaluated = session.scalar(select(Record.id).where(Record.work_order_id == w.id, Record.kind == 'EVALUATE'))
-            return bool(input.workOrderId) or not evaluated
-        rows = [w for w in rows if visible(w)]
+    stmt = task_query(input)
+    if input.purpose == 'REPAIR':
+        stmt = stmt.where(WorkOrder.assignee_id == actor)
+        if not input.workOrderId:
+            stmt = stmt.where(WorkOrder.status.in_(('ASSIGNED', 'REPAIRING')))
+    elif input.purpose == 'ACCEPTANCE':
+        stmt = stmt.where(WorkOrder.assignee_id != actor)
+        if not input.workOrderId:
+            stmt = stmt.where(WorkOrder.status == 'WAITING_ACCEPTANCE')
+    else:
+        stmt = stmt.where(WorkOrder.reporter_id == actor, WorkOrder.status == 'ACCEPTED')
+        if not input.workOrderId:
+            evaluated = select(Record.id).where(Record.work_order_id == WorkOrder.id,
+                                                Record.kind == 'EVALUATE').exists()
+            stmt = stmt.where(~evaluated)
+    async with authorized_query(request, [codes[input.purpose]], stmt) as (session, stmt):
+        rows = list(session.scalars(stmt))
         result = paged(rows, input, request, 'work-tasks', lambda w: w.id)
         result['items'] = [detail(session, w, internal=input.purpose != 'EVALUATION', user_id=actor)[0] for w in result['items']]
         return result
 
 
-async def allowed_space_ids(request, codes, space_ids):
-    # Re-check each current SPACE scope through D; stored department IDs are timer snapshots,
-    # not an authorization source after a master-data change.
+@asynccontextmanager
+async def authorized_query(request, codes, stmt, *, required_space=None):
+    # D owns current permissions. Never hold a database snapshot while waiting
+    # for D. A newly matching room must be authorized too, even if the last
+    # previously visible order left the result set during the first lookup.
     for code in codes:
-        await peers.permission(code, request)
-    allowed = set()
-    for ident in sorted(set(space_ids)):
-        if all([bool(await peers.permission(code, request, ident, required=False)) for code in codes]):
-            allowed.add(ident)
-    return allowed
+        await peers.permission(code, request, required_space)
+    checked, allowed = set(), set()
+    if required_space:
+        checked.add(required_space)
+        allowed.add(required_space)
+    spaces = stmt.with_only_columns(WorkOrder.space_id).distinct()
+    while True:
+        with read_snapshot() as session:
+            missing = set(session.scalars(spaces)) - checked
+            if not missing:
+                yield session, stmt.where(WorkOrder.space_id.in_(allowed))
+                return
+        for ident in sorted(missing):
+            for code in codes:
+                if not await peers.permission(code, request, ident, required=False):
+                    break
+            else:
+                allowed.add(ident)
+            checked.add(ident)
+
+
+def cohort(input):
+    from backend.shared.clock import parse_time
+    stmt = select(WorkOrder)
+    if input.spaceId:
+        stmt = stmt.where(WorkOrder.space_id == input.spaceId)
+    if input.startTime:
+        stmt = stmt.where(WorkOrder.created_at >= parse_time(input.startTime),
+                          WorkOrder.created_at < parse_time(input.endTime))
+    return stmt
 
 
 async def orders(request, input):
     codes = ['m3.work_order.read'] + (['m3.work_order.read_all'] if input.view == 'MANAGED' else [])
-    with db.sessions()() as session:
-        stmt = select(WorkOrder)
-        if input.view == 'OWN':
-            stmt = stmt.where(WorkOrder.reporter_id == user(request))
-        elif input.view == 'ASSIGNED':
-            stmt = stmt.where(WorkOrder.assignee_id == user(request))
-        if input.status:
-            stmt = stmt.where(WorkOrder.status == input.status)
-        if input.spaceId:
-            stmt = stmt.where(WorkOrder.space_id == input.spaceId)
-        if input.startTime:
-            from backend.shared.clock import parse_time
-            stmt = stmt.where(WorkOrder.created_at >= parse_time(input.startTime), WorkOrder.created_at < parse_time(input.endTime))
-        rows = list(session.scalars(stmt))
-    allowed = await allowed_space_ids(request, codes, [w.space_id for w in rows])
-    return paged([db.work_output(w) for w in rows if w.space_id in allowed], input, request,
-        'orders', lambda w: w['workOrderId'])
+    stmt = cohort(input)
+    if input.view == 'OWN':
+        stmt = stmt.where(WorkOrder.reporter_id == user(request))
+    elif input.view == 'ASSIGNED':
+        stmt = stmt.where(WorkOrder.assignee_id == user(request))
+    if input.status:
+        stmt = stmt.where(WorkOrder.status == input.status)
+    async with authorized_query(request, codes, stmt) as (session, stmt):
+        return paged([db.work_output(w) for w in session.scalars(stmt)], input, request,
+                     'orders', lambda w: w['workOrderId'])
 
 
 async def order_detail(request, input):
@@ -317,7 +352,7 @@ async def order_detail(request, input):
     operational = bool(managed)
     if not operational and w.assignee_id == user(request):
         operational = bool(await peers.permission('m3.repair.manage', request, w.space_id, required=False))
-    with db.sessions()() as session:
+    with read_snapshot() as session:
         output, timeline = detail(session, db.get_order(session, w.id), internal=operational, user_id=user(request), management=bool(managed))
     return {'detail': output, 'timeline': timeline}
 
@@ -325,25 +360,19 @@ async def order_detail(request, input):
 async def stats(request, input):
     from backend.shared.clock import parse_time
     start, end = parse_time(input.startTime), parse_time(input.endTime)
-    with db.sessions()() as session:
-        stmt = select(WorkOrder).where(WorkOrder.created_at >= start, WorkOrder.created_at < end)
-        if input.spaceId:
-            stmt = stmt.where(WorkOrder.space_id == input.spaceId)
+    from backend.m3.models import StageCycle
+    stmt = cohort(input)
+    async with authorized_query(request, ['m3.statistics.read'], stmt,
+                                required_space=input.spaceId) as (session, stmt):
         rows = list(session.scalars(stmt))
-    allowed = await allowed_space_ids(request, ['m3.statistics.read'], [w.space_id for w in rows])
-    if input.spaceId:
-        await peers.permission('m3.statistics.read', request, input.spaceId)
-    rows = [w for w in rows if w.space_id in allowed]
+        checked_at = utc_now()
+        cycles = session.scalars(select(StageCycle).where(
+            StageCycle.work_order_id.in_(stmt.with_only_columns(WorkOrder.id)), StageCycle.due_at.is_not(None)))
+        overdue = {cycle.work_order_id for cycle in cycles
+                   if cycle.due_at <= (cycle.exited_at or checked_at)}
     counts = {key: sum(w.status == key for w in rows) for key in db.STATUSES}
     samples = [(w.accepted_at - w.first_repair_started_at).total_seconds() for w in rows
         if w.status == 'ACCEPTED' and w.first_repair_started_at and w.accepted_at and w.accepted_at >= w.first_repair_started_at]
-    from backend.m3.models import StageCycle
-    checked_at = utc_now()
-    with db.sessions()() as session:
-        cycles = list(session.scalars(select(StageCycle).where(
-            StageCycle.work_order_id.in_([w.id for w in rows]), StageCycle.due_at.is_not(None))))
-        overdue = {cycle.work_order_id for cycle in cycles
-            if cycle.due_at <= (cycle.exited_at or checked_at)}
     return dict(startTime=format_time(start), endTime=format_time(end), spaceId=input.spaceId,
         checkedAt=format_time(checked_at), totalCount=len(rows), statusCounts=counts,
         overdueCount=len(overdue), averageRepairSeconds=sum(samples) / len(samples) if samples else None,
