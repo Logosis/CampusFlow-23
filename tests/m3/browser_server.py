@@ -4,7 +4,7 @@ Never deploy this test harness or expose its loopback port externally.
 """
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -60,7 +60,8 @@ def make_app():
         kwargs['transport'] = httpx.MockTransport(fake.handler)
         return original(*args, **kwargs)
     shared_client.httpx.AsyncClient = client
-    fixed = lambda: datetime(2026, 10, 15, 4, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 15, 4, tzinfo=timezone.utc)
+    fixed = lambda: now
     domain.utc_now = service.utc_now = clock.utc_now = fixed
     asyncio.run(seed_async())
     app = create_app('m3', router, tick=worker.tick)
@@ -86,6 +87,13 @@ def make_app():
             app.state.lose_report = False
             return failure('UNAVAILABLE', 'Browser test: committed response lost')
         return response
+
+    @app.post('/__test__/next-day')
+    async def next_day():
+        nonlocal now
+        now += timedelta(days=1)
+        await worker.tick()
+        return {'testOnly': True}
 
     @app.post('/__test__/lose-next-report')
     async def lose_report():
