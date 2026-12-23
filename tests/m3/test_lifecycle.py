@@ -118,3 +118,17 @@ def test_pass_fail_concurrent_exactly_one_decision(api, call, db_factory):
     assert sorted(results) == [200, 409]
     with db_factory() as s:
         assert s.scalar(select(func.count()).select_from(Record).where(Record.kind.in_(('ACCEPT', 'RETURN')))) == 1
+
+
+def test_cancel_forbidden_while_repair_confirmation_is_unknown(call, peers_double):
+    peers_double.fail['m1', 'change_room_limit'] = 'TRANSPORT'
+    started = mutate(call, 'start_repair', assigned(call), 'technician')
+    assert started['seatSync']['status'] == 'UNKNOWN'
+    w = started['workOrder']
+    body = dict(workOrderId=w['workOrderId'], expectedVersion=w['version'], requestId='cancel-late')
+    assert call('cancel_work_order', body, status=409)['code'] == 'CONFLICT'
+    current = call('get_work_order', {'workOrderId': w['workOrderId']})
+    assert current['detail']['workOrder'] == w
+    assert current['detail']['seatSync'] == started['seatSync']
+    assert [e['type'] for e in current['timeline']] == ['REPORT', 'DISPATCH', 'REPAIR']
+    assert not any(b['kind'] == 'M3_CANCELLED' for b in peers_double.notifications.values())
