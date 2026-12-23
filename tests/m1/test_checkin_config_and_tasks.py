@@ -177,6 +177,7 @@ def test_all_m1_contract_routes_and_frontend_pages_are_present():
 
     assert app.state.implemented == set(SERVICES["m1"])
     root = Path(__file__).resolve().parents[2]
-    for name in ("index.html", "screen.html"):
+    assert 'src="./student.js"' in (root / "frontend/m1/index.html").read_text(encoding="utf-8")
+    for name in ("student.js", "screen.html"):
         text = (root / "frontend" / "m1" / name).read_text(encoding="utf-8")
         assert "../shared/auth.js" in text
