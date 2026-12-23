@@ -207,6 +207,16 @@ def world(monkeypatch) -> FakeWorld:
     return fake
 
 
+@pytest.fixture(autouse=True)
+def reset_worker_throttle():
+    """后台节流是模块级状态，逐用例复位，避免上一个用例的扫描时间影响下一个。"""
+    from backend.m2 import service
+
+    service._last_scan = float("-inf")
+    service._last_compensation = float("-inf")
+    yield
+
+
 @pytest.fixture(scope="session", autouse=True)
 def database(tmp_path_factory):
     """独立 SQLite 测试库：只建本模块表。"""
@@ -305,6 +315,20 @@ def clear_config() -> None:
             row.timeout_seconds = None
             row.check_interval_seconds = None
             db.commit()
+
+
+def run_timeout_scan() -> None:
+    """直接触发一轮超时扫描。
+
+    后台按配置周期节流，用例启动时 worker 可能刚扫过一轮，这里先复位扫描时间，
+    保证被调用的这一轮真的执行，不受配置周期影响。
+    """
+    import asyncio
+
+    from backend.m2 import service
+
+    service._last_scan = float("-inf")
+    asyncio.run(service._timeout_scan())
 
 
 def slot(hours_ahead: int = 2, hours: int = 1) -> dict:

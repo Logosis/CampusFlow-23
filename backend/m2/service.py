@@ -22,6 +22,7 @@ PENDING = "PENDING"
 COMPENSATION_SECONDS = 5
 logger = logging.getLogger(__name__)
 _last_compensation = float("-inf")
+_last_scan = float("-inf")
 
 
 # --------------------------------------------------------------------- 小工具
@@ -627,12 +628,17 @@ async def tick() -> None:
 
 
 async def _timeout_scan() -> None:
+    global _last_scan
     with core.session() as db:
         row = core.get_config_row(db)
         interval = row.check_interval_seconds
         db.commit()
     if interval is None or interval <= 0:
         return
+    started = time.monotonic()
+    if started - _last_scan < interval:
+        return
+    _last_scan = started
     with core.session() as db:
         due = db.scalars(select(Application).where(
             Application.status == PENDING, Application.expires_at.is_not(None),
