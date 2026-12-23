@@ -415,6 +415,7 @@ async def queue_notification(db: Session, application: Application, kind: str,
     record = NotificationRecord(
         application_id=application.application_id, kind=kind, request_id=new_id(),
         recipient_ids=list(recipient_ids), status="PENDING",
+        content_snapshot={"title": title, "body": body},
     )
     db.add(record)
     db.flush()
@@ -424,6 +425,15 @@ async def queue_notification(db: Session, application: Application, kind: str,
 async def deliver_notification(db: Session, record: NotificationRecord,
                                application: Application) -> None:
     record.attempts += 1
+    content = record.content_snapshot
+    if content is None:
+        # m2_0004 之前的未确认请求可能已在 D 受理，沿用当时的原文。
+        content = {
+            "title": "整教室预约已通过" if record.kind == KIND_APPROVED else _notification_title(record.kind),
+            "body": (f"{record.kind}: 教室 {application.space_id}，时段 {t(application.start_time)} 至 "
+                     f"{t(application.end_time)}，用途 {application.purpose}"),
+        }
+        record.content_snapshot = content
     payload = {
         "requestId": record.request_id,
         "sourceModule": "M2",
@@ -431,8 +441,8 @@ async def deliver_notification(db: Session, record: NotificationRecord,
         "spaceId": application.space_id,
         "recipientUserIds": list(record.recipient_ids),
         "kind": record.kind,
-        "title": _notification_title(record.kind),
-        "body": _notification_body(record.kind, application),
+        "title": content["title"],
+        "body": content["body"],
     }
     try:
         data = await peers.send_notification(payload)
@@ -450,7 +460,7 @@ async def deliver_notification(db: Session, record: NotificationRecord,
 def _notification_title(kind: str) -> str:
     return {
         KIND_PENDING: "整教室预约待审批",
-        KIND_APPROVED: "整教室预约已通过",
+        KIND_APPROVED: "整教室审批通过，请核对教室占用结果",
         KIND_REJECTED: "整教室预约被驳回",
         KIND_TIMEOUT: "整教室预约超时撤销",
         KIND_CANCELLED: "整教室预约已撤销",
@@ -458,21 +468,31 @@ def _notification_title(kind: str) -> str:
 
 
 def _notification_body(kind: str, application: Application) -> str:
-    return (
-        f"{kind}: 教室 {application.space_id}，时段 {t(application.start_time)} 至 "
-        f"{t(application.end_time)}，用途 {application.purpose}"
+    prefix = (
+        f"申请编号 {application.application_id}，教室 {application.space_id}，"
+        f"时段 {t(application.start_time)} 至 {t(application.end_time)}，用途 "
     )
+    hint = ("。请在申请详情确认教室已占用后再使用。若占用失败，请另选时段重新申请。"
+            if kind == KIND_APPROVED else "")
+    # D-S09 最多接收 2000 字。只缩短邮件预览，原申请保留完整用途。
+    available = 2000 - len(prefix) - len(hint)
+    if available < 1:
+        return prefix[:1999 - len(hint)] + "…" + hint
+    purpose = application.purpose
+    if len(purpose) > available:
+        purpose = purpose[:available - 1] + "…"
+    return prefix + purpose + hint
 
 
 async def queue_audit(db: Session, action: str, application: Application | None,
                       result: str, summary: str, *, request_id: str | None = None,
-                      actor_id: str | None = None) -> None:
+                      actor_id: str | None = None) -> AuditRecord:
     payload = {
         "requestId": request_id or new_id(),
         "sourceModule": "M2",
         "actorType": "USER" if actor_id else "SYSTEM",
         "actorId": actor_id or "M2",
-        "objectType": "M2_APPLICATION",
+        "objectType": "M2_APPLICATION" if application is not None else "M2_APPROVAL_CONFIG",
         "businessId": application.application_id if application is not None else "m2-approval-config",
         "spaceId": application.space_id if application is not None else None,
         "action": action,
@@ -483,6 +503,7 @@ async def queue_audit(db: Session, action: str, application: Application | None,
     record = AuditRecord(request_id=payload["requestId"], payload=payload, status="PENDING")
     db.add(record)
     db.flush()
+    return record
 
 
 async def flush_audit(record: AuditRecord) -> None:
@@ -496,15 +517,3 @@ async def flush_audit(record: AuditRecord) -> None:
         record.status = "SUCCESS"
         record.audit_id = data.get("auditId") if isinstance(data, dict) else None
         record.message = ""
-
-
-async def audit_detached(payload: dict) -> None:
-    """与具体申请无关的事件（如配置变更）：独立事务记录，失败不影响已完成业务。"""
-    from backend.shared.db import session_factory
-
-    with session_factory("m2")() as db:
-        record = AuditRecord(request_id=payload["requestId"], payload=payload, status="PENDING")
-        db.add(record)
-        db.flush()
-        await flush_audit(record)
-        db.commit()

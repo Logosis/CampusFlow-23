@@ -194,6 +194,29 @@ def test_repeat_seed_preserves_renamed_codes_receipts_and_versions(maintenance_d
     denied('CONFLICT', lambda: perform(CASES[3] | {'seatCode': 'TEST-S-001'}))
 
 
+def test_unregistered_seat_code_cannot_be_reused_in_another_room(maintenance_db):
+    seat = perform(CASES[3] | {'seatCode': 'A001'})
+    perform(CASES[5] | {'seatId': seat['seatId']})
+    before = snapshot(maintenance_db)
+    denied('CONFLICT', lambda: perform(CASES[3] | {
+        'spaceId': 'sp-cs', 'seatCode': 'A001', 'requestId': 'reuse-in-another-room'}))
+    assert snapshot(maintenance_db) == before
+
+
+def test_room_and_seat_can_be_reenabled_independently(maintenance_db):
+    room = perform(CASES[1] | {'enabled': False})
+    seat = perform(CASES[4] | {'enabled': False, 'seatCode': 'TEST-S-001'})
+    assert not room['enabled'] and not seat['enabled']
+    assert room['registered'] and seat['registered']
+    reopened = perform(CASES[1] | {'requestId': 'reopen-room', 'expectedVersion': room['version']})
+    assert reopened == room | {'enabled': True, 'version': 3}
+    with maintenance_db() as db:
+        assert db.get(Seat, seat['seatId']).enabled is False
+    restored = perform(CASES[4] | {'requestId': 'restore-seat', 'expectedVersion': seat['version'],
+                                  'seatCode': seat['seatCode']})
+    assert restored == seat | {'enabled': True, 'version': 3}
+
+
 def test_parent_unregister_requires_all_seats_unregistered_even_if_disabled(maintenance_db):
     before = snapshot(maintenance_db)
     denied('CONFLICT', lambda: perform(CASES[2]))

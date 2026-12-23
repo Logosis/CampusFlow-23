@@ -5,11 +5,15 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
+from contextlib import contextmanager
 from hashlib import sha256
+from threading import Lock
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from backend.shared.clock import format_time
 from backend.shared.errors import ApiError
@@ -122,27 +126,23 @@ async def get_classroom_options(payload: dict, caller: core.Caller) -> dict:
     start, end = payload.get("startTime"), payload.get("endTime")
     if (start is None) != (end is None):
         raise ApiError("INVALID_ARGUMENT", "开始与结束时间必须同时提供或同时省略")
-    data = await peers.list_spaces({"departmentId": payload.get("departmentId")}, caller.actor)
+    # D-S06 分页后直接透传游标，不能在 D 的第一页上再次切片。
+    data = await peers.list_spaces({
+        "departmentId": payload.get("departmentId"),
+        "limit": core.limit_of(payload.get("limit")), "cursor": payload.get("cursor"),
+    }, caller.actor)
     spaces = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(spaces, list):
+    if not isinstance(spaces, list) or "nextCursor" not in data:
         raise ApiError("UNAVAILABLE", "空间列表返回格式不符合约定")
-    signature = _signature("spaces", payload.get("departmentId"))
-    offset = core.decode_cursor(payload.get("cursor"), signature)
-    limit = core.limit_of(payload.get("limit"))
-    page = spaces[offset:offset + limit]
     items = []
-    for space in page:
+    for space in spaces:
         availability = None
         if start is not None:
             availability = peers.availability_of(
                 await peers.room_availability(space["spaceId"], start, end, caller.actor)
             ).model_dump()
         items.append({"space": space, "availability": availability})
-    nxt = offset + limit
-    return {
-        "items": items,
-        "nextCursor": (core.encode_cursor({"offset": nxt, "s": signature}) if nxt < len(spaces) else None),
-    }
+    return {"items": items, "nextCursor": data["nextCursor"]}
 
 
 # --------------------------------------------------------------------- S02
@@ -206,8 +206,20 @@ async def _notify(db, application: Application, kind: str, recipients: list[str]
 
 
 # --------------------------------------------------------------------- S03
+async def _visible_spaces(rows, caller: core.Caller, code: str, grant: dict):
+    # 无目标的 D-S04 只说明持有某个范围的授权。分页前按教室核验，院系归属由 D 判定。
+    if any(scope["type"] == "GLOBAL" for scope in grant["allowedScopes"]):
+        return rows
+    allowed = {}
+    for row in rows:
+        if row.space_id not in allowed:
+            decision = await core.permission_state(caller, code, {"type": "SPACE", "id": row.space_id})
+            allowed[row.space_id] = decision["allowed"]
+    return [row for row in rows if allowed[row.space_id]]
+
+
 async def get_approval_tasks(payload: dict, caller: core.Caller) -> dict:
-    await core.require_permission(caller, "m2.approval.approve")
+    grant = await core.require_permission(caller, "m2.approval.approve")
     with core.session() as db:
         filters = [Application.status == PENDING]
         if payload.get("applicationId"):
@@ -218,8 +230,9 @@ async def get_approval_tasks(payload: dict, caller: core.Caller) -> dict:
                           .order_by(Application.submitted_at.desc(), Application.application_id)).all()
         rows = [item for item in rows if _level_approver(core.application_config(item),
                 item.current_level or 0) == caller.user_id]
+        rows = await _visible_spaces(rows, caller, "m2.approval.approve", grant)
         signature = _signature("tasks", caller.user_id, payload.get("applicationId"),
-                               payload.get("spaceId"))
+                               payload.get("spaceId"), payload.get("limit"))
         offset = core.decode_cursor(payload.get("cursor"), signature)
         limit = core.limit_of(payload.get("limit"))
         views = [core.application_view(db, item) for item in rows]
@@ -229,6 +242,34 @@ async def get_approval_tasks(payload: dict, caller: core.Caller) -> dict:
 
 # --------------------------------------------------------------------- S04
 async def submit_approval(payload: dict, caller: core.Caller) -> dict:
+    try:
+        return await _submit_approval(payload, caller)
+    except ApiError as exc:
+        if exc.code == "FORBIDDEN" and caller.is_user:
+            await _record_denied_approval(payload, caller, exc.message)
+        raise
+
+
+async def _record_denied_approval(payload: dict, caller: core.Caller, reason: str) -> None:
+    # 业务事务已退出。独立保存拒绝事件，由原补偿任务投递，D 暂时不可用仍返回原拒绝。
+    key = json.dumps(["denied-approval", caller.user_id, payload], sort_keys=True)
+    event_id = sha256(key.encode()).hexdigest()
+    with core.session() as db:
+        existing = select(AuditRecord.id).where(AuditRecord.request_id == event_id)
+        if db.scalar(existing) is not None:
+            return
+        application = core.load_application(db, payload["applicationId"])
+        try:
+            await core.queue_audit(db, "SUBMIT_APPROVAL", application, "REJECTED", reason,
+                                   actor_id=caller.user_id, request_id=event_id)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if db.scalar(existing) is None:
+                raise  # 只接受另一并发请求已保存同一事件的情况。
+
+
+async def _submit_approval(payload: dict, caller: core.Caller) -> dict:
     with core.session() as db:
         space_id = core.load_application(db, payload["applicationId"]).space_id
     await core.require_permission(caller, "m2.approval.approve", {"type": "SPACE", "id": space_id})
@@ -405,17 +446,16 @@ async def get_application(payload: dict, caller: core.Caller) -> dict:
 
 
 async def _ensure_visible(application: Application, caller: core.Caller) -> None:
-    if caller.is_user and application.applicant_id == caller.user_id:
+    target = {"type": "SPACE", "id": application.space_id}
+    participant = caller.is_user and application.applicant_id == caller.user_id
+    if not participant:
+        with core.session() as db:
+            participant = db.scalar(select(Approval.approval_id).where(
+                Approval.application_id == application.application_id,
+                Approval.approver_id == caller.user_id).limit(1)) is not None
+    if participant and (await core.permission_state(caller, "m2.application.read", target))["allowed"]:
         return
-    with core.session() as db:
-        handled = db.scalars(select(Approval).where(
-            Approval.application_id == application.application_id,
-            Approval.approver_id == caller.user_id)).first()
-        db.rollback()
-    if handled is not None:
-        return
-    await core.require_permission(caller, "m2.application.read_all",
-                                  {"type": "SPACE", "id": application.space_id})
+    await core.require_permission(caller, "m2.application.read_all", target)
 
 
 async def get_applications(payload: dict, caller: core.Caller) -> dict:
@@ -423,18 +463,16 @@ async def get_applications(payload: dict, caller: core.Caller) -> dict:
     if (start is None) != (end is None):
         raise ApiError("INVALID_ARGUMENT", "开始与结束时间必须同时提供或同时省略")
     view = payload["view"]
+    code = "m2.application.read_all" if view == "MANAGED" else "m2.application.read"
+    grant = await core.require_permission(caller, code)
     with core.session() as db:
         filters = []
         if view == "OWN":
-            await core.require_permission(caller, "m2.application.read")
             filters.append(Application.applicant_id == caller.user_id)
         elif view == "HANDLED":
-            await core.require_permission(caller, "m2.application.read")
             handled_ids = select(Approval.application_id).where(
                 Approval.approver_id == caller.user_id)
             filters.append(Application.application_id.in_(handled_ids))
-        else:
-            await core.require_permission(caller, "m2.application.read_all")
         if payload.get("status"):
             filters.append(Application.status == payload["status"])
         if payload.get("spaceId"):
@@ -447,6 +485,7 @@ async def get_applications(payload: dict, caller: core.Caller) -> dict:
         rows = db.scalars(select(Application).where(*filters)
                           .order_by(Application.submitted_at.desc(),
                                     Application.application_id)).all()
+        rows = await _visible_spaces(rows, caller, code, grant)
         signature = _signature("applications", view, caller.user_id, payload.get("status"),
                                start, end, payload.get("spaceId"),
                                payload.get("applicationId"), payload.get("limit"))
@@ -528,20 +567,11 @@ async def update_approval_config(payload: dict, caller: core.Caller) -> dict:
         row.version += 1
         result = core.config_view(row)
         guard.store(db, result)
+        audit = await core.queue_audit(db, "UPDATE_APPROVAL_CONFIG", None, "SUCCESS",
+                                       "修改整教室预约配置", actor_id=caller.user_id)
+        audit_id = audit.id
         db.commit()
-    await core.audit_detached({
-        "requestId": core.new_id(),
-        "sourceModule": "M2",
-        "actorType": "USER" if caller.is_user else "SYSTEM",
-        "actorId": caller.user_id if caller.is_user else "M2",
-        "objectType": "M2_APPROVAL_CONFIG",
-        "businessId": "m2-approval-config",
-        "spaceId": None,
-        "action": "UPDATE_APPROVAL_CONFIG",
-        "occurredAt": format_time(core.now()),
-        "result": "SUCCESS",
-        "summary": "修改整教室预约配置",
-    })
+    await _retry_audit(audit_id)
     return result
 
 
@@ -582,18 +612,18 @@ def _validate_levels(levels: list) -> list[dict]:
 
 
 async def _validate_approvers(levels: list[dict], scopes: list[dict], caller: core.Caller) -> None:
-    target = {"type": scopes[0]["type"], "id": scopes[0]["id"]}
     ids = [lv["approverId"] for lv in levels]
-    people = await peers.people_by_ids(ids, target, caller.actor)
-    by_id = {person.get("userId"): person for person in people}
-    for user_id in ids:
-        person = by_id.get(user_id)
-        if person is None:
-            raise ApiError("NOT_FOUND", f"审批人 {user_id} 不存在")
-        if person.get("accountStatus") != "ACTIVE":
-            raise ApiError("INVALID_ARGUMENT", f"审批人 {user_id} 已停用")
-        if person.get("eligible") is not True:
-            raise ApiError("INVALID_ARGUMENT", f"审批人 {user_id} 不具备整教室审批权限")
+    for target in scopes:
+        people = await peers.people_by_ids(ids, target, caller.actor)
+        by_id = {person.get("userId"): person for person in people}
+        for user_id in ids:
+            person = by_id.get(user_id)
+            if person is None:
+                raise ApiError("NOT_FOUND", f"审批人 {user_id} 不存在")
+            if person.get("accountStatus") != "ACTIVE":
+                raise ApiError("INVALID_ARGUMENT", f"审批人 {user_id} 已停用")
+            if person.get("eligible") is not True:
+                raise ApiError("INVALID_ARGUMENT", f"审批人 {user_id} 不具备整教室审批权限")
 
 
 # --------------------------------------------------------------------- S09
@@ -691,16 +721,13 @@ async def _compensate() -> None:
         return
     _last_compensation = now
     with core.session() as db:
-        syncs = db.scalars(select(SeatSync).where(SeatSync.status.in_(["PENDING", "UNKNOWN"]))
-                           .limit(10)).all()
-        notes = db.scalars(select(NotificationRecord).where(
-            NotificationRecord.status.in_(["PENDING", "UNKNOWN"])).limit(10)).all()
-        audits = db.scalars(select(AuditRecord).where(
-            AuditRecord.status.in_(["PENDING", "UNKNOWN"])).limit(10)).all()
-        sync_ids = [s.id for s in syncs]
-        note_ids = [n.id for n in notes]
-        audit_ids = [a.id for a in audits]
-        db.rollback()
+        def pending_ids(model):
+            return list(db.scalars(select(model.id).where(model.status.in_(["PENDING", "UNKNOWN"]))
+                                   .order_by(model.attempts, model.id).limit(10)))
+
+        sync_ids = pending_ids(SeatSync)
+        note_ids = pending_ids(NotificationRecord)
+        audit_ids = pending_ids(AuditRecord)
     for sync_id in sync_ids:
         await _retry_sync(sync_id)
     for note_id in note_ids:
@@ -709,11 +736,33 @@ async def _compensate() -> None:
         await _retry_audit(audit_id)
 
 
+_delivery_guard = Lock()
+_in_flight: set[tuple[type, int]] = set()
+
+
+@contextmanager
+def _pending_delivery(model, record_id: int):
+    """即时投递与后台补偿共用。进程内只在登记时加锁，跨进程跳过已锁定的待办。"""
+    key = (model, record_id)
+    with _delivery_guard:
+        busy = key in _in_flight
+        if not busy:
+            _in_flight.add(key)
+    if busy:
+        yield None, None
+        return
+    try:
+        with core.session() as db:
+            row = db.get(model, record_id, with_for_update={"skip_locked": True})
+            yield db, row if row is not None and row.status in {"PENDING", "UNKNOWN"} else None
+    finally:
+        with _delivery_guard:
+            _in_flight.discard(key)
+
+
 async def _retry_sync(sync_id: int) -> None:
-    with core.session() as db:
-        sync = db.get(SeatSync, sync_id)
-        if sync is None or sync.status not in {"PENDING", "UNKNOWN"}:
-            db.rollback()
+    with _pending_delivery(SeatSync, sync_id) as (db, sync):
+        if sync is None:
             return
         application = core.load_application(db, sync.application_id)
         if sync.status == "UNKNOWN" and sync.attempts >= 1:
@@ -747,10 +796,8 @@ async def _verify_sync_with_m1(application: Application, sync: SeatSync) -> bool
 
 
 async def _retry_notification(note_id: int) -> None:
-    with core.session() as db:
-        record = db.get(NotificationRecord, note_id)
-        if record is None or record.status not in {"PENDING", "UNKNOWN"}:
-            db.rollback()
+    with _pending_delivery(NotificationRecord, note_id) as (db, record):
+        if record is None:
             return
         application = core.load_application(db, record.application_id)
         await core.deliver_notification(db, record, application)
@@ -758,10 +805,8 @@ async def _retry_notification(note_id: int) -> None:
 
 
 async def _retry_audit(audit_id: int) -> None:
-    with core.session() as db:
-        record = db.get(AuditRecord, audit_id)
-        if record is None or record.status not in {"PENDING", "UNKNOWN"}:
-            db.rollback()
+    with _pending_delivery(AuditRecord, audit_id) as (db, record):
+        if record is None:
             return
         await core.flush_audit(record)
         db.commit()

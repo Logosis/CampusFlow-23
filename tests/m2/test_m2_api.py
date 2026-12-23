@@ -3,7 +3,7 @@
 覆盖：配置校验、提交与拒绝、逐级审批、最终占用、驳回/撤销/超时解除、查询权限与分页、
 请求编号幂等、版本冲突、外部依赖失败与未知结果、通知审计失败不抹掉业务状态。
 外部依赖用 conftest 的替身，M2 自身业务与校验不被替换。
-配置接口（M2-S08）按共同规则只由 M1 管理入口的 USER 调用，测试用 source="m1" 表达。
+审批配置（M2-S08）支持 M1 管理入口转发和 M2 页面直连，均按当前用户全局权限校验。
 """
 from __future__ import annotations
 
@@ -403,7 +403,7 @@ def test_approval_is_idempotent_for_same_request(client):
     assert len(detail["approvals"]) == 1
 
 def test_occupancy_conflict_keeps_approved_but_marks_sync_rejected(client, world):
-    data = submit(client, period=slot(8))
+    data = submit(client, period=slot(8), purpose="会" * 2000)
     application = data["application"]
     app_id = application["applicationId"]
     # M1 对该来源版本一律明确拒绝（含中间级的解除写回）
@@ -414,6 +414,11 @@ def test_occupancy_conflict_keeps_approved_but_marks_sync_rejected(client, world
     world.limit_default = "SUCCESS"
     assert two["application"]["status"] == "APPROVED"
     assert two["seatSync"]["status"] == "REJECTED"
+    notification = next(item["notification"] for item in two["notifications"]
+                        if item["notification"] and item["notification"]["kind"] == "M2_APPROVED")
+    assert len(notification["body"]) <= 2000 and two["application"]["purpose"] == "会" * 2000
+    assert "核对教室占用结果" in notification["title"]
+    assert "占用失败" in notification["body"] and app_id in notification["body"]
     detail = call(client, "get_application", {"applicationId": app_id}, account=STUDENT)
     assert detail["application"]["status"] == "APPROVED"
     assert detail["seatSync"]["status"] == "REJECTED"
@@ -711,3 +716,187 @@ def test_pending_sync_is_recovered_after_interruption_before_dispatch(client, wo
         row = db.query(SeatSync).filter_by(application_id=app["applicationId"]).one()
         assert row.status == "SUCCESS" and row.request_id == original_request
         assert row.attempts == 1
+
+
+@pytest.mark.parametrize("account", [APPROVER2, STUDENT, APPROVER1])
+def test_denied_approval_queues_one_audit_and_does_not_advance(client, world, account):
+    from sqlalchemy import select
+    from backend.m2.models import AuditRecord
+
+    app = submit(client)["application"]
+    actor_id = f"u-{account}"
+    if account == APPROVER1:
+        world.permission_override[actor_id] = {"m2.approval.approve": False}
+    body = {"applicationId": app["applicationId"], "level": 1, "decision": "APPROVE",
+            "expectedVersion": app["version"], "comment": "不应写入审计", "requestId": new_rid()}
+    world.audit_error = True
+    for _ in range(2):
+        assert call(client, "submit_approval", body, account=account, expected=403)["code"] == "FORBIDDEN"
+    with session_factory("m2")() as db:
+        records = db.scalars(select(AuditRecord).where(
+            AuditRecord.payload["businessId"].as_string() == app["applicationId"],
+            AuditRecord.payload["result"].as_string() == "REJECTED")).all()
+        assert len(records) == 1
+        event = records[0].payload
+        assert event["actorId"] == actor_id and event["actorType"] == "USER"
+        assert event["action"] == "SUBMIT_APPROVAL" and event["spaceId"] == app["spaceId"]
+        assert event["summary"] and body["comment"] not in str(event)
+        audit_id = records[0].id
+    current = call(client, "get_application", {"applicationId": app["applicationId"]}, account=STUDENT)
+    assert current["application"] == app and current["approvals"] == []
+    asyncio.run(service._retry_audit(audit_id))
+    world.audit_error = False
+    asyncio.run(service._retry_audit(audit_id))
+    asyncio.run(service._retry_audit(audit_id))
+    attempts = [p for p in calls_of(world, "d", "audit") if p["requestId"] == event["requestId"]]
+    assert attempts == [event, event]
+    with session_factory("m2")() as db:
+        assert db.get(AuditRecord, audit_id).status == "SUCCESS"
+
+
+def test_scoped_approver_and_manager_only_receive_visible_rows(client, monkeypatch):
+    first = submit(client)["application"]
+    second = submit(client, space="sp-cs")["application"]
+    original = service.core.permission_state
+
+    async def scoped(caller, code, scope=None):
+        if code in {"m2.approval.approve", "m2.application.read_all"}:
+            target = {"type": "SPACE", "id": first["spaceId"]}
+            return {"allowed": scope is None or scope == target, "allowedScopes": [target]}
+        return await original(caller, code, scope)
+
+    monkeypatch.setattr(service.core, "permission_state", scoped)
+    for function, query in [("get_approval_tasks", {}), ("get_applications", {"view": "MANAGED"})]:
+        for app, count in [(first, 1), (second, 0)]:
+            page = call(client, function, {**query, "applicationId": app["applicationId"]}, account=APPROVER1)
+            assert len(page["items"]) == count
+            assert page["nextCursor"] is None
+
+
+def test_all_configured_scopes_must_have_qualified_approvers(client, monkeypatch):
+    before = config(client)
+    body = good_config(before["version"])
+    body["applicationScopes"] = [{"type": "SPACE", "id": sid} for sid in ("sp-school", "sp-cs")]
+    original = service.peers.people_by_ids
+
+    async def scoped(ids, target, actor):
+        people = await original(ids, target, actor)
+        if target["id"] == "sp-cs":
+            people[-1]["eligible"] = False
+        return people
+
+    monkeypatch.setattr(service.peers, "people_by_ids", scoped)
+    assert update_config(client, body, expected=422)["code"] == "INVALID_ARGUMENT"
+    assert config(client) == before
+
+
+def test_config_audit_is_queued_before_external_delivery_and_replays_once(client, world):
+    from sqlalchemy import select
+    from backend.m2.models import AuditRecord
+
+    world.audit_error = True
+    body = good_config(config(client)["version"])
+    with session_factory("m2")() as db:
+        prior = set(db.scalars(select(AuditRecord.id)))
+    saved = update_config(client, body)
+    assert update_config(client, body) == saved
+    with session_factory("m2")() as db:
+        rows = list(db.scalars(select(AuditRecord).where(AuditRecord.id.not_in(prior))))
+        assert len(rows) == 1 and rows[0].status == "UNKNOWN"
+        event = rows[0].payload
+        assert event["action"] == "UPDATE_APPROVAL_CONFIG"
+        assert event["objectType"] == "M2_APPROVAL_CONFIG" and event["actorId"] == "u-admin"
+    world.audit_error = False
+    asyncio.run(service._retry_audit(rows[0].id))
+    assert [p for p in calls_of(world, "d", "audit") if p["requestId"] == event["requestId"]] == [event, event]
+
+
+def test_classroom_options_follows_d_cursor(client, monkeypatch):
+    original = service.peers.list_spaces
+
+    async def paged(filters, actor):
+        spaces = (await original(filters, actor))["items"]
+        assert filters["limit"] == 1
+        if filters.get("cursor") == "second":
+            return {"items": spaces[1:], "nextCursor": None}
+        return {"items": spaces[:1], "nextCursor": "second"}
+
+    monkeypatch.setattr(service.peers, "list_spaces", paged)
+    first = call(client, "get_classroom_options", {"limit": 1}, account=STUDENT)
+    assert first["nextCursor"]
+    second = call(client, "get_classroom_options", {"limit": 1, "cursor": first["nextCursor"]}, account=STUDENT)
+    assert second["nextCursor"] is None
+    assert first["items"][0]["space"]["spaceId"] != second["items"][0]["space"]["spaceId"]
+
+
+def test_revoked_read_access_also_hides_detail_and_maintenance_impact(client, world):
+    app = submit(client)["application"]
+    target = {"applicationId": app["applicationId"]}
+    world.permission_override["u-student1"] = {"m2.application.read": False}
+    for function in ("get_application", "get_maintenance_impact"):
+        assert call(client, function, target, account=STUDENT, expected=403)["code"] == "FORBIDDEN"
+
+
+def test_configuration_page_and_admin_proxy_share_version_and_permissions(client, world):
+    before = call(client, "get_approval_config", {}, account="admin")
+    body = good_config(before["version"])
+    assert call(client, "update_approval_config", body, account=STUDENT, expected=403)["code"] == "FORBIDDEN"
+    saved = call(client, "update_approval_config", body, account="admin")
+    assert saved == config(client)
+    assert saved["version"] == before["version"] + 1
+    assert update_config(client, body) == saved
+    world.permission_override["u-admin"] = {"m2.config.manage": False}
+    assert call(client, "update_approval_config", body, account="admin", expected=403)["code"] == "FORBIDDEN"
+
+
+def test_concurrent_notification_retry_sends_original_content_once(client, world, monkeypatch):
+    from backend.m2.models import NotificationRecord
+
+    world.notification_error = True
+    application_id = submit(client)["application"]["applicationId"]
+    first = next(payload for _, name, payload in world.calls if name == "send_notification")
+    with session_factory("m2")() as db:
+        note_id = db.query(NotificationRecord).filter_by(application_id=application_id).one().id
+
+    world.notification_error = False
+    original = service.peers.send_notification
+    sent = []
+
+    async def delayed(payload):
+        sent.append(payload)
+        await asyncio.sleep(0)
+        return await original(payload)
+
+    monkeypatch.setattr(service.peers, "send_notification", delayed)
+    monkeypatch.setattr(service.core, "_notification_title", lambda kind: "新模板")
+
+    async def race():
+        await asyncio.gather(service._retry_notification(note_id), service._retry_notification(note_id))
+
+    asyncio.run(race())
+    assert len(sent) == 1
+    assert sent[0] == first
+    with session_factory("m2")() as db:
+        assert db.get(NotificationRecord, note_id).status == "ACCEPTED"
+
+
+def test_legacy_unknown_notification_replays_original_template(client, world):
+    from backend.m2.models import NotificationRecord
+
+    world.notification_error = True
+    application = submit(client, purpose="组会")["application"]
+    with session_factory("m2")() as db:
+        row = db.query(NotificationRecord).filter_by(application_id=application["applicationId"]).one()
+        row.kind = service.core.KIND_APPROVED
+        row.content_snapshot = None
+        note_id, request_id = row.id, row.request_id
+        db.commit()
+
+    world.notification_error = False
+    asyncio.run(service._retry_notification(note_id))
+    payload = [item for _, name, item in world.calls if name == "send_notification"][-1]
+    assert payload["requestId"] == request_id
+    assert payload["title"] == "整教室预约已通过"
+    assert payload["body"] == (
+        f"M2_APPROVED: 教室 sp-school，时段 {application['startTime']} 至 {application['endTime']}，用途 组会"
+    )

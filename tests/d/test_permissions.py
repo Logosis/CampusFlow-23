@@ -429,6 +429,30 @@ def test_invalid_user_cannot_fall_back_to_system(permission_db, db_client, fixtu
     assert response.status_code == 200 and response.json()["data"]["allowed"] is True
 
 
+def test_student_and_technician_grants_combine(permission_db):
+    with permission_db.begin() as db:
+        db.add(UserRole(user_id="u-student1", role_id="r-technician"))
+    assert check("m1.reservation.create")["allowed"] is True
+    assert check("m3.repair.manage", peer="m3")["allowed"] is True
+    assert check("m2.approval.approve", peer="m2")["allowed"] is False
+
+
+def test_approver_loses_permission_without_relogin(permission_db, db_client, fixture_data, monkeypatch):
+    from backend.d import roles
+
+    monkeypatch.setattr(roles, "session_factory", lambda module: permission_db)
+    token = real_login(db_client, fixture_data, "approver1")
+    args = {"json": {"permissionCode": "m2.approval.approve", "targetScope": SPACE_CS},
+            "headers": headers(mode="USER", peer="m2", credential=token)}
+    assert db_client.post(PATH, **args).json()["data"]["allowed"] is True
+    admin = real_login(db_client, fixture_data, "admin")
+    response = db_client.post("/api/v1/d/manage_roles", headers=headers(mode="USER", credential=admin),
+                              json={"operation": "SET_USER_ROLES", "requestId": "revoke-approval",
+                                    "userId": "u-approver1", "roleIds": [], "expectedVersion": 1})
+    assert response.status_code == 200
+    assert db_client.post(PATH, **args).json()["data"]["allowed"] is False
+
+
 def test_http_uses_updated_role_grants_without_relogin(permission_db, db_client, fixture_data):
     token = real_login(db_client, fixture_data)
     args = {"json": {"permissionCode": "d.master.read"}, "headers": headers(mode="USER", credential=token)}

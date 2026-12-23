@@ -171,7 +171,7 @@ def test_two_workers_process_two_recipients_once(ready, monkeypatch):
         assert all(r.status == 'SUBMITTED' and r.attempt_count == 1 for r in rows)
 
 
-def test_expiration_and_late_completion_cannot_restore_or_resend(ready, monkeypatch):
+def test_expiration_and_late_completion_schedule_one_retry(ready, monkeypatch):
     enqueue()
     claim = worker.claim_one()
     monkeypatch.setattr(worker, 'utc_now', lambda: _START + timedelta(seconds=worker.LEASE_SECONDS))
@@ -188,6 +188,15 @@ def test_expiration_and_late_completion_cannot_restore_or_resend(ready, monkeypa
         second.result(timeout=15)
     with ready() as db:
         row = db.scalar(select(NotificationDelivery))
-        assert row.status == 'UNKNOWN' and row.attempt_count == 1
+        assert row.status == 'PENDING' and row.attempt_count == 1
+        assert row.next_attempt_at == _START + timedelta(seconds=worker.LEASE_SECONDS + 5)
         assert row.attempt_token is None and row.lease_expires_at is None
     assert worker.run_batch() == 0
+    monkeypatch.setattr(worker, 'utc_now', lambda: _START + timedelta(seconds=worker.LEASE_SECONDS + 5))
+    retry = worker.claim_one()
+    assert retry and retry.token != claim.token and worker.claim_one() is None
+    assert not worker.finish(claim, MailResult('SUBMITTED', 'late'))
+    assert worker.finish(retry, MailResult('SUBMITTED', 'SMTP_ACCEPTED'))
+    with ready() as db:
+        row = db.scalar(select(NotificationDelivery))
+        assert row.status == 'SUBMITTED' and row.attempt_count == 2

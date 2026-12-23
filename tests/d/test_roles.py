@@ -249,6 +249,24 @@ def test_unknown_references_are_404_without_partial_changes(roles_db, data):
     assert snapshot(roles_db) == before
 
 
+@pytest.mark.parametrize('change', [
+    WRITES[3] | {'userId': 'u-admin'},
+    WRITES[2] | {'roleId': 'r-admin'},
+    WRITES[1] | {'roleId': 'r-admin', 'grants': [GRANT]},
+])
+def test_last_global_admin_change_rolls_back(roles_db, change):
+    before = snapshot(roles_db)
+    denied('CONFLICT', lambda: perform(change))
+    assert snapshot(roles_db) == before
+
+
+def test_disabled_account_cannot_be_last_global_admin(roles_db):
+    perform(WRITES[3] | {'roleIds': ['r-admin']})
+    with roles_db.begin() as db:
+        db.get(User, 'u-student1').account_status = 'DISABLED'
+    denied('CONFLICT', lambda: perform(WRITES[3] | {'userId': 'u-admin', 'requestId': 'remove'}))
+
+
 def test_current_identity_changes_and_permission_revocation_before_replay(roles_db):
     first = create(grants=[])
     perform(WRITES[3] | {'roleIds': [first['roleId']]})
@@ -258,6 +276,8 @@ def test_current_identity_changes_and_permission_revocation_before_replay(roles_
              'requestId': 'grant', 'name': first['name'], 'status': 'ACTIVE', 'grants': [GRANT]})
     with roles_db() as db:
         assert build_identity(db, 'u-student1')['grants'] == [GRANT]
+    # 先交接管理权限，验证旧管理员撤权后连历史请求也无法重放。
+    perform(WRITES[3] | {'requestId': 'handover', 'expectedVersion': 2, 'roleIds': ['r-admin']})
     remove = WRITES[3] | {'requestId': 'remove-my-roles', 'userId': 'u-admin'}
     assert perform(remove)['roleIds'] == []
     for data in [remove, WRITES[0], READS[0]]:

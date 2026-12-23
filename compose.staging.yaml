@@ -1,0 +1,43 @@
+# Compose 2.24.4+. Overlay for the shared test host only, never production.
+# Keep the gateway on 127.0.0.1:8080. Use an SSH tunnel for browser access.
+x-test-service: &test-service
+  restart: unless-stopped
+  image: campusflow-test:${CAMPUSFLOW_REVISION:?missing revision}
+  pull_policy: never
+  env_file: !reset []
+  ports: !reset []
+  volumes: !reset []
+  environment: &test-environment
+    APP_ENV: test
+    TEST_CLOCK_FILE: ""
+    SERVICE_CREDENTIAL_D: ${SERVICE_CREDENTIAL_D:?missing service credential}
+    SERVICE_CREDENTIAL_M1: ${SERVICE_CREDENTIAL_M1:?missing service credential}
+    SERVICE_CREDENTIAL_M2: ${SERVICE_CREDENTIAL_M2:?missing service credential}
+    SERVICE_CREDENTIAL_M3: ${SERVICE_CREDENTIAL_M3:?missing service credential}
+    SMTP_FROM: campusflow@example.test
+
+services:
+  postgres:
+    restart: unless-stopped
+    ports: !reset []
+  mailpit:
+    restart: unless-stopped
+    ports: !reset []
+  d:
+    <<: *test-service
+    environment:
+      <<: *test-environment
+      D_SESSION_SECRET: ${D_SESSION_SECRET:?missing session secret}
+  m1:
+    <<: *test-service
+    build: !reset null
+  m2:
+    <<: *test-service
+    build: !reset null
+  m3:
+    <<: *test-service
+    build: !reset null
+  gateway:
+    restart: unless-stopped
+    labels:
+      campusflow.revision: ${CAMPUSFLOW_REVISION:?missing revision}

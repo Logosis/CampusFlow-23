@@ -137,6 +137,7 @@ class NotificationRecord(Base):
     request_id: Mapped[str] = mapped_column(String(64), nullable=False)
     recipient_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+    content_snapshot: Mapped[dict | None] = mapped_column(JSON)
     notification: Mapped[dict | None] = mapped_column(JSON)
     message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

@@ -123,6 +123,15 @@ def test_repair_keeps_restriction_until_acceptance_and_preserves_other_sources()
     cancelled = call("m1", "get_my_reservation", {"reservationId": reservation["reservationId"]}, reporter)
     assert cancelled["status"] == "CANCELLED_MAINTENANCE"
     assert cancelled["checkInTime"] == reservation["checkInTime"]
+    admin = login("admin")
+
+    def check_maintenance(events):
+        rows = [event for event in events if event["action"] == "CANCEL_MAINTENANCE"]
+        assert len(rows) == 1
+        assert rows[0]["actorId"] == "M1" and rows[0]["result"] == "SUCCESS"
+        assert rows[0]["spaceId"] == "sp-school" and rows[0]["summary"]
+
+    eventually(lambda: audits(admin, "M1", reservation["reservationId"]), check_maintenance, seconds=15)
     occupied = call("m1", "get_room_availability", {"spaceId": "sp-school", **period}, source="m2")
     assert "M3" in occupied["blockedBy"]
     result = call("m3", "submit_completion", {"workOrderId": work["workOrderId"], "summary": "已修复",
@@ -268,3 +277,94 @@ def test_pending_approval_keeps_rules_after_real_admin_config_change():
         sync_success(two)
     finally:
         change(original)
+
+
+def test_denied_approval_is_audited_once_without_advancing_application():
+    student, admin, first, second = [login(name) for name in ("student1", "admin", "approver1", "approver2")]
+    app = call("m2", "submit_application", {"spaceId": "sp-school", **slot(5),
+               "purpose": "越权审批审计核对", "requestId": rid()}, student)["application"]
+    target = {"applicationId": app["applicationId"]}
+    assert call("m2", "get_approval_tasks", target, second)["items"] == []
+    attempt = {**target, "level": 1, "decision": "APPROVE", "expectedVersion": app["version"], "requestId": rid()}
+    for _ in range(2):
+        assert call("m2", "submit_approval", attempt, second, expected=403)["code"] == "FORBIDDEN"
+    task = call("m2", "get_approval_tasks", target, first)["items"][0]
+    assert task["application"] == app and task["approvals"] == []
+
+    def check(events):
+        denied = [event for event in events if event["action"] == "SUBMIT_APPROVAL"]
+        assert len(denied) == 1
+        assert denied[0]["result"] == "REJECTED" and denied[0]["actorId"] == "u-approver2"
+        assert denied[0]["spaceId"] == app["spaceId"] and denied[0]["summary"]
+
+    eventually(lambda: audits(admin, "M2", app["applicationId"]), check, seconds=15)
+    call("m2", "cancel_application", {**target, "expectedVersion": app["version"], "requestId": rid()}, student)
+
+
+def test_seat_protection_and_last_approval_conflict_keep_original_booking():
+    applicant, student, admin = [login(name) for name in ("student1", "student2", "admin")]
+    period = slot(7)
+    app = call("m2", "submit_application", {"spaceId": "sp-school", **period,
+               "purpose": "个人预约与末级审批竞争", "requestId": rid()}, applicant)["application"]
+    seat_id = "seat-school-1"
+    booking = call("m1", "reserve_seat", {"seatId": seat_id, **period, "requestId": rid()}, student)
+    query = {"operation": "GET_SEAT", "seatId": seat_id}
+    seat = call("m1", "query_master", query, admin)
+    change = {"operation": "UPDATE_SEAT", "seatId": seat_id, "seatCode": seat["seatCode"],
+              "socketTags": seat["socketTags"], "enabled": False, "requestId": rid(),
+              "expectedVersion": seat["version"]}
+    assert call("m1", "maintain_master", change, admin, expected=409)["code"] == "CONFLICT"
+    assert call("m1", "query_master", query, admin) == seat
+    for level in (1, 2):
+        result = call("m2", "submit_approval", {"applicationId": app["applicationId"], "level": level,
+                      "decision": "APPROVE", "expectedVersion": app["version"], "requestId": rid()},
+                      login(f"approver{level}"))
+        app = result["application"]
+    assert app["status"] == "APPROVED" and result["seatSync"]["status"] == "REJECTED"
+    saved = call("m1", "get_my_reservation", {"reservationId": booking["reservationId"]}, student)
+    assert saved["status"] == "RESERVED" and saved["seatId"] == seat_id
+
+
+
+def test_disabled_registered_room_accepts_report_but_not_reservation():
+    admin, student = login("admin"), login("student1")
+    room = call("m1", "maintain_master", {"operation": "CREATE_SPACE", "name": "暂停开放测试教室",
+                "location": "测试楼", "ownerKind": "SCHOOL", "departmentId": None,
+                "enabled": False, "isStudyRoom": True, "requestId": rid()}, admin)
+    target = {"spaceId": room["spaceId"]}
+    assert not call("m1", "get_room_availability", {**target, **slot()}, source="m2")["canOccupy"]
+    options = call("m3", "get_report_locations", target, student)["items"]
+    assert len(options) == 1 and options[0]["spaceId"] == room["spaceId"] and not options[0]["enabled"]
+    work = call("m3", "report_fault", {**target, "faultLocation": "前排", "description": "漏水",
+                "requestId": rid()}, student)["workOrder"]
+    assert work["status"] == "WAITING_ASSIGNMENT"
+    call("m3", "cancel_work_order", {"workOrderId": work["workOrderId"], "requestId": rid(),
+         "expectedVersion": work["version"]}, student)
+    call("m1", "maintain_master", {"operation": "UNREGISTER_SPACE", **target,
+         "expectedVersion": room["version"], "requestId": rid()}, admin)
+
+
+def test_revoked_approver_session_loses_access_and_recovers_without_login():
+    student, admin, approver = [login(name) for name in ("student1", "admin", "approver1")]
+    app = call("m2", "submit_application", {"spaceId": "sp-school", **slot(5),
+               "purpose": "原会话权限变更", "requestId": rid()}, student)["application"]
+    target = {"applicationId": app["applicationId"]}
+    assert len(call("m2", "get_approval_tasks", target, approver)["items"]) == 1
+    user = {"userId": "u-approver1"}
+    original = call("m1", "manage_roles", {"operation": "GET_USER_ROLES", **user}, admin)
+
+    def set_roles(ids, version):
+        return call("m1", "manage_roles", {"operation": "SET_USER_ROLES", **user, "roleIds": ids,
+                   "expectedVersion": version, "requestId": rid()}, admin)
+
+    revoked = set_roles([], original["version"])
+    try:
+        call("m2", "get_approval_tasks", target, approver, expected=403)
+        call("m2", "submit_approval", {**target, "level": 1, "decision": "APPROVE",
+             "expectedVersion": app["version"], "requestId": rid()}, approver, expected=403)
+        saved = call("m2", "get_application", target, student)
+        assert saved["application"] == app and not saved["approvals"]
+    finally:
+        set_roles(original["roleIds"], revoked["version"])
+    assert len(call("m2", "get_approval_tasks", target, approver)["items"]) == 1
+    call("m2", "cancel_application", {**target, "expectedVersion": app["version"], "requestId": rid()}, student)

@@ -22,6 +22,9 @@
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
             padding: 18px; margin-bottom: 18px; }
   section h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+  fieldset { margin: 12px 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+  .stack { display: grid; gap: 10px; }
+  [hidden] { display: none !important; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
   input, select, textarea { font: inherit; padding: 7px 9px; border: 1px solid var(--line);
@@ -46,6 +49,7 @@
   .SUCCESS { color: var(--ok); } .UNKNOWN { color: var(--warn); } .REJECTED-sync { color: var(--bad); }
   .muted { color: var(--muted); font-size: 13px; }
   .msg { border-radius: 6px; padding: 9px 12px; margin: 10px 0; font-size: 13px; display: none; }
+  .msg.warn { background: #fff5d9; color: #744b08; }
   .msg.show { display: block; }
   .msg.err { background: #fdecea; color: var(--bad); border: 1px solid #f5c6c2; }
   .msg.ok { background: #eaf7ef; color: var(--ok); border: 1px solid #bfe3cd; }
@@ -66,15 +70,20 @@
 </header>
 
 <main>
-  <div class="msg" id="msg"></div>
+  <div class="msg" id="msg" role="status"></div>
+  <section id="pending" hidden>
+    <h2>上一次操作的结果待核实</h2>
+    <p id="pending-info"></p>
+    <button type="button" id="retry">用原请求重试</button>
+  </section>
 
   <section>
     <h2>我的可操作项</h2>
     <div class="muted" id="actions">加载中…</div>
   </section>
 
-  <section>
-    <h2>提交整教室预约申请</h2>
+  <section id="apply-box" hidden>
+    <h2>提交整教室预约申请（北京时间）</h2>
     <div class="row">
       <label>教室
         <select id="space"></select>
@@ -95,28 +104,31 @@
   </section>
 
   <section>
-    <h2>我的申请</h2>
+    <h2>申请与审批</h2>
     <div class="row">
       <label>查看
         <select id="view">
-          <option value="OWN">我提交的</option>
+          <option value="TASKS">待我审批</option>
+          <option value="OWN" selected>我提交的</option>
           <option value="HANDLED">我处理过的</option>
-          <option value="MANAGED">全部（需管理权限）</option>
+          <option value="MANAGED">管理范围内的申请</option>
         </select>
       </label>
       <label>状态
         <select id="status">
           <option value="">全部</option>
-          <option>PENDING</option>
-          <option>APPROVED</option>
-          <option>REJECTED</option>
-          <option>TIMEOUT_CANCELLED</option>
-          <option>CANCELLED</option>
+          <option value="PENDING">待审批</option>
+          <option value="APPROVED">审批通过</option>
+          <option value="REJECTED">已驳回</option>
+          <option value="TIMEOUT_CANCELLED">超时撤销</option>
+          <option value="CANCELLED">已撤销</option>
         </select>
       </label>
       <button id="refresh" type="button">刷新列表</button>
     </div>
-    <div id="list"><div class="empty">暂无数据</div></div>
+    <div id="list" style="overflow:auto"></div>
+    <div class="row"><button type="button" class="ghost" id="prev" disabled>上一页</button>
+      <span id="page"></span><button type="button" class="ghost" id="next" disabled>下一页</button></div>
   </section>
 
   <section id="detail-box" hidden>
@@ -137,46 +149,59 @@
     </div>
   </section>
   <section id="config-box" hidden>
-    <h2>审批配置（M2-S08）</h2>
-    <div class="muted" id="config">加载中…</div>
-    <div class="row" style="margin-top:10px">
-      <button class="ghost" id="load-config" type="button">读取当前配置</button>
-    </div>
+    <h2>审批配置</h2>
+    <p class="muted">保存后只影响新申请。在途申请继续使用提交时的审批人和时限。</p>
+    <button class="ghost" id="load-config" type="button">读取当前配置</button>
+    <form id="config-form" hidden>
+      <fieldset id="config-controls">
+        <legend id="config-version"></legend>
+        <div id="config-rows"></div>
+        <div class="row">
+          <label>计时起点<select id="clock">
+            <option value="CURRENT_LEVEL">进入当前审批级别</option>
+            <option value="SUBMISSION">提交申请</option>
+          </select></label>
+          <label>超时时限（秒）<input type="number" min="1" required id="timeout"></label>
+          <label>扫描间隔（秒）<input type="number" min="1" required id="interval"></label>
+          <button id="save-config" type="submit">保存配置</button>
+        </div>
+      </fieldset>
+    </form>
+    <p id="config-note" role="status"></p>
+    <a hidden id="admin-link" href="../m1/admin.html?owner=M2#config-panel">前往统一管理页面</a>
   </section>
 </main>
 
 <script type="module">
 import { getCredential, clearSession, api } from "../shared/auth.js";
 
-const $ = (id) => document.getElementById(id);
-const state = { actions: [], selected: null, detail: null };
+import { configRows } from "../shared/config-rows.js";
+import { applicationStatus, syncMessage, readPeriod, listRequest } from "./workflow.js";
 
+const $ = (id) => document.getElementById(id);
+const state = { actions: [], selected: null, userId: null, pending: null, busy: false };
+let pendingKey, listVersion = 0, detailVersion = 0, messageTimer;
+let cursors = [null], nextCursor = null;
+const operationNames = { SUBMIT: "提交申请", APPROVE: "审批", READ: "查看申请", CONFIGURE: "配置",
+  CANCEL: "撤销", MANAGED_READ: "管理查询" };
 function show(message, kind = "err") {
+  clearTimeout(messageTimer);
   const box = $("msg");
   box.textContent = message;
   box.className = "msg show " + kind;
-  if (kind === "ok") setTimeout(() => { box.className = "msg"; }, 4000);
+  if (kind === "ok") messageTimer = setTimeout(() => { box.className = "msg"; }, 4000);
 }
 
 function clearMessage() { $("msg").className = "msg"; }
 
-function toIso(local) {
-  if (!local) return null;
-  const value = new Date(local);
-  if (Number.isNaN(value.getTime())) return null;
-  return value.toISOString();
+const campusClock = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "short", hourCycle: "h23",
+});
+const shortTime = iso => iso ? campusClock.format(new Date(iso)) : "—";
+function statusTag(item) {
+  const { label, tone } = applicationStatus(item);
+  return '<span class="tag ' + escapeHtml(tone) + '">' + escapeHtml(label) + '</span>';
 }
-
-function toLocal(iso) {
-  if (!iso) return "";
-  const value = new Date(iso);
-  if (Number.isNaN(value.getTime())) return "";
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
-       + `T${pad(value.getHours())}:${pad(value.getMinutes())}`;
-}
-
-function shortTime(iso) { return iso ? iso.replace("T", " ").replace("Z", " UTC") : "—"; }
 
 function allowed(operation) {
   return state.actions.some((item) => item.operation === operation && item.allowed);
@@ -201,7 +226,7 @@ async function loadActions() {
     state.actions = data.actions || [];
     $("actions").innerHTML = state.actions
       .map((item) => `<span class="tag ${item.allowed ? "APPROVED" : "CANCELLED"}">`
-        + `${item.operation}：${item.allowed ? "可用" : item.reason || "不可用"}</span>`)
+        + `${escapeHtml(operationNames[item.operation])}：${item.allowed ? "可用" : "不可用"}</span>`)
       .join(" ");
   } catch (error) {
     show(`可操作项读取失败：${error.message}`);
@@ -209,18 +234,32 @@ async function loadActions() {
 }
 
 // ------------------------------------------------------------------ 教室与时段
+async function rooms(filters, target) {
+  const items = [], seen = new Set();
+  let cursor;
+  do {
+    const page = await api("m2", "get_classroom_options", { ...filters, limit: 100, ...(cursor && { cursor }) });
+    items.push(...page.items);
+    if (target && page.items.some(item => item.space.spaceId === target)) break;
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error("教室分页异常，请重新读取。");
+    seen.add(cursor);
+  } while (cursor);
+  return items;
+}
+
 async function loadSpaces() {
   try {
-    const data = await api("m2", "get_classroom_options", { limit: 100 });
+    const items = await rooms({});
     const select = $("space");
     select.innerHTML = "";
-    for (const item of data.items) {
+    for (const item of items) {
       const option = document.createElement("option");
       option.value = item.space.spaceId;
       option.textContent = `${item.space.name}（${item.space.location}）`;
       select.appendChild(option);
     }
-    if (!data.items.length) {
+    if (!items.length) {
       const option = document.createElement("option");
       option.textContent = "没有可用教室";
       option.value = "";
@@ -234,12 +273,14 @@ async function loadSpaces() {
 async function checkAvailability() {
   clearMessage();
   const spaceId = $("space").value;
-  const startTime = toIso($("start"));
-  const endTime = toIso($("end"));
-  if (!spaceId || !startTime || !endTime) { show("请选择教室并填写开始、结束时间"); return; }
+  const period = readPeriod($("start"), $("end"));
+  $("availability").textContent = "";
+  if (!spaceId || !period) { show("请选择教室，并填写开始早于结束的有效时段"); return; }
   try {
-    const data = await api("m2", "get_classroom_options", { startTime, endTime, limit: 100 });
-    const item = data.items.find((entry) => entry.space.spaceId === spaceId);
+    const items = await rooms(period, spaceId);
+    const current = readPeriod($("start"), $("end"));
+    if (spaceId !== $("space").value || period.startTime !== current?.startTime || period.endTime !== current?.endTime) return;
+    const item = items.find(entry => entry.space.spaceId === spaceId);
     const availability = item && item.availability;
     if (!availability) { $("availability").textContent = "该教室没有返回可用性结果。"; return; }
     $("availability").textContent = availability.canOccupy
@@ -253,81 +294,153 @@ async function checkAvailability() {
 async function submitApplication() {
   clearMessage();
   const spaceId = $("space").value;
-  const startTime = toIso($("start"));
-  const endTime = toIso($("end"));
+  const period = readPeriod($("start"), $("end"));
   const purpose = $("purpose").value.trim();
   if (!spaceId) { show("请选择教室"); return; }
-  if (!startTime || !endTime) { show("请填写开始与结束时间"); return; }
+  if (!period) { show("请填写开始早于结束的有效时段"); return; }
   if (!purpose) { show("用途不能为空"); return; }
-  const button = $("submit");
-  button.disabled = true;
+  await send("submit_application", { spaceId, ...period, purpose, requestId: crypto.randomUUID() });
+}
+
+const operations = { update_approval_config: "保存审批配置", submit_application: "提交申请", submit_approval: "审批", cancel_application: "撤销申请" };
+function updatePending() {
+  const pending = state.pending;
+  $("pending").hidden = !pending;
+  $("pending-info").textContent = pending
+    ? operations[pending.name] + " · " + (pending.body.applicationId || pending.body.spaceId || "版本 " + pending.body.expectedVersion) + " · 请求号 " + pending.body.requestId : "";
+  $("retry").disabled = state.busy;
+  $("save-config").disabled = state.busy || Boolean(pending);
+  $("load-config").disabled = state.busy;
+  $("submit").disabled = state.busy || Boolean(pending);
+  for (const button of $("actions-box").querySelectorAll("button")) button.disabled = $("submit").disabled;
+}
+
+async function send(name, body) {
+  if (state.busy || (state.pending && state.pending.body !== body)) return;
+  state.busy = true;
+  const attempt = {name, body};
+  state.pending = attempt;
+  updatePending();
   try {
-    const data = await api("m2", "submit_application",
-      { spaceId, startTime, endTime, purpose, requestId: crypto.randomUUID() });
-    show(`已提交，申请编号 ${data.application.applicationId}，当前状态 ${data.application.status}`, "ok");
-    state.selected = data.application.applicationId;
-    await Promise.all([loadList(), loadDetail()]);
+    sessionStorage.setItem(pendingKey, JSON.stringify(attempt));
+    const data = await api("m2", name, body);
+    state.pending = null;
+    if (name === "update_approval_config") {
+      showConfig(data);
+      $("config-note").textContent = "已保存版本 " + data.version + "，仅对新申请生效。";
+      show("审批配置已保存。", "ok");
+      return;
+    }
+    const { label, tone } = applicationStatus(data);
+    const id = data.application.applicationId;
+    show(operations[name] + "已受理 · " + id + " · " + label +
+      (data.application.status === "APPROVED" ? "。" + syncMessage(data) : ""),
+      tone === "REJECTED" && data.application.status === "APPROVED" ? "err" :
+      tone === "PENDING" && data.application.status === "APPROVED" ? "warn" : "ok");
+    resetDetail();
+    if (name === "submit_application") $("view").value = "OWN";
+    if (name === "submit_approval" && allowed("READ")) $("view").value = "HANDLED";
+    $("status").value = "";
+    state.selected = id;
+    renderDetail(data);
+    $("detail-box").hidden = false;
+    await loadList();
   } catch (error) {
-    show(`提交失败：${error.message}（${error.code}）`);
+    if (!state.pending) { show("已收到业务回执，请刷新查看最新记录。"); return; }
+    if (error.httpStatus === 401) { location.href = "/login.html"; return; }
+    if (!error.httpStatus || error.httpStatus >= 500) {
+      show("结果待核实，请使用原请求重试。", "warn");
+    } else {
+      state.pending = null;
+      if (name === "update_approval_config") {
+        $("config-note").textContent = error.message + (error.code === "CONFLICT" ? "，请重新读取配置。" : "");
+      }
+      show(operations[name] + "未完成：" + error.message);
+    }
   } finally {
-    button.disabled = false;
+    state.busy = false;
+    updatePending();
+    if (!state.pending) sessionStorage.removeItem(pendingKey);
   }
 }
 
 // ------------------------------------------------------------------ 列表与详情
-async function loadList() {
-  clearMessage();
+function resetDetail() {
+  detailVersion++;
+  state.selected = null;
+  $("detail-box").hidden = true;
+}
+
+async function loadList(path = [null]) {
+  const version = ++listVersion;
   const view = $("view").value;
-  const status = $("status").value;
-  const body = { view, limit: 50 };
-  if (status) body.status = status;
+  $("status").disabled = view === "TASKS";
+  $("next").disabled = $("prev").disabled = true;
+  $("page").textContent = "";
+  $("list").textContent = "正在读取…";
   try {
-    const data = await api("m2", "get_applications", body);
-    const rows = data.items || [];
+    const data = await api("m2", ...listRequest(view, $("status").value, path.at(-1)));
+    if (version !== listVersion) return;
+    cursors = path;
+    nextCursor = data.nextCursor;
+    $("next").disabled = !nextCursor;
+    $("prev").disabled = path.length === 1;
+    $("page").textContent = "第 " + path.length + " 页";
+    const rows = data.items;
     if (!rows.length) { $("list").innerHTML = '<div class="empty">暂无数据</div>'; return; }
     $("list").innerHTML = `<table><thead><tr>
-        <th>申请编号</th><th>教室</th><th>时段</th><th>用途</th><th>状态</th><th>当前级</th>
+        <th>申请编号</th><th>教室</th><th>时段（北京）</th><th>用途</th><th>状态</th><th>当前级</th>
       </tr></thead><tbody>${rows.map((item) => {
         const a = item.application;
         const selected = state.selected === a.applicationId ? " class=\"sel\"" : "";
-        return `<tr${selected} data-id="${a.applicationId}" style="cursor:pointer">
-          <td><code>${a.applicationId.slice(0, 8)}</code></td>
-          <td>${a.spaceId}</td>
+        return `<tr${selected} data-id="${escapeHtml(a.applicationId)}" style="cursor:pointer">
+          <td><code>${escapeHtml(a.applicationId.slice(0, 8))}</code></td>
+          <td>${escapeHtml(a.spaceId)}</td>
           <td>${shortTime(a.startTime)}<br><span class="muted">→ ${shortTime(a.endTime)}</span></td>
           <td>${escapeHtml(a.purpose)}</td>
-          <td><span class="tag ${a.status}">${a.status}</span></td>
+          <td>${statusTag(item)}</td>
           <td>${a.currentLevel ?? "—"}</td>
         </tr>`;
       }).join("")}</tbody></table>`;
     $("list").querySelectorAll("tr[data-id]").forEach((row) => {
-      row.addEventListener("click", () => { state.selected = row.dataset.id; loadList(); loadDetail(); });
+      row.addEventListener("click", () => {
+        for (const other of $("list").querySelectorAll("tr[data-id]")) other.classList.toggle("sel", row === other);
+        loadDetail(row.dataset.id);
+      });
     });
   } catch (error) {
-    show(`列表读取失败：${error.message}`);
+    if (version === listVersion) $("list").textContent = "列表读取失败：" + error.message;
   }
 }
 
-async function loadDetail() {
-  if (!state.selected) { $("detail-box").hidden = true; return; }
+async function loadDetail(id) {
+  resetDetail();
+  const version = detailVersion;
+  state.selected = id;
+  const task = $("view").value === "TASKS";
   try {
-    const data = await api("m2", "get_application", { applicationId: state.selected });
-    state.detail = data;
+    // 尚未处理的审批人只能从自己的当前待办读取，本人、已办和管理视图使用 S05。
+    const data = task
+      ? (await api("m2", "get_approval_tasks", { applicationId: id })).items[0]
+      : await api("m2", "get_application", { applicationId: id });
+    if (version !== detailVersion) return;
+    if (!data) { show("该申请已不在你的待办中，请刷新列表。"); return; }
     renderDetail(data);
     $("detail-box").hidden = false;
   } catch (error) {
-    show(`详情读取失败：${error.message}`);
+    if (version === detailVersion) show(`详情读取失败：${error.message}`);
   }
 }
 
 function renderDetail(data) {
   const a = data.application;
   $("detail").innerHTML = `
-    <dt>申请编号</dt><dd><code>${a.applicationId}</code></dd>
-    <dt>申请人</dt><dd>${a.applicantId}</dd>
-    <dt>教室</dt><dd>${a.spaceId}</dd>
+    <dt>申请编号</dt><dd><code>${escapeHtml(a.applicationId)}</code></dd>
+    <dt>申请人</dt><dd>${escapeHtml(a.applicantId)}</dd>
+    <dt>教室</dt><dd>${escapeHtml(a.spaceId)}</dd>
     <dt>时段</dt><dd>${shortTime(a.startTime)} → ${shortTime(a.endTime)}</dd>
     <dt>用途</dt><dd>${escapeHtml(a.purpose)}</dd>
-    <dt>状态</dt><dd><span class="tag ${a.status}">${a.status}</span></dd>
+    <dt>状态</dt><dd>${statusTag(data)}</dd>
     <dt>当前审批级</dt><dd>${a.currentLevel ?? "—"}</dd>
     <dt>版本</dt><dd>${a.version}</dd>
     <dt>提交时间</dt><dd>${shortTime(a.submittedAt)}</dd>
@@ -336,34 +449,32 @@ function renderDetail(data) {
     <dt>终结时间</dt><dd>${shortTime(a.terminatedAt)}</dd>
     <dt>终结原因</dt><dd>${escapeHtml(a.terminationReason || "—")}</dd>`;
 
-  const sync = data.seatSync;
-  $("sync").textContent = sync
-    ? `整室占用写回：${sync.status}${sync.message ? "（" + sync.message + "）" : ""}`
-      + ` 来源版本 ${sync.sourceVersion}`
-    : "尚未发出整室占用写回。";
+  $("sync").textContent = syncMessage(data) + (data.seatSync?.message ? " " + data.seatSync.message : "");
 
   $("approvals").innerHTML = data.approvals.length
     ? `<table><thead><tr><th>级别</th><th>审批人</th><th>决定</th><th>意见</th><th>时间</th></tr></thead>
        <tbody>${data.approvals.map((item) => `<tr>
-         <td>${item.level}</td><td>${item.approverId}</td>
-         <td><span class="tag ${item.decision === "APPROVE" ? "APPROVED" : "REJECTED"}">${item.decision}</span></td>
+         <td>${item.level}</td><td>${escapeHtml(item.approverId)}</td>
+         <td><span class="tag ${item.decision === "APPROVE" ? "APPROVED" : "REJECTED"}">${item.decision === "APPROVE" ? "通过" : "驳回"}</span></td>
          <td>${escapeHtml(item.comment || "—")}</td><td>${shortTime(item.decidedAt)}</td>
        </tr>`).join("")}</tbody></table>`
     : "尚未审批";
 
   renderActions(a);
-  loadImpact(a.applicationId);
+  updatePending();
+  if ($("view").value !== "TASKS") loadImpact(a.applicationId, detailVersion);
 
+  const receipt = { PENDING: "等待受理", ACCEPTED: "已受理，投递结果另查", REJECTED: "未受理", UNKNOWN: "受理待核实" };
   $("notes").innerHTML = data.notifications.length
-    ? data.notifications.map((item) => `<div>${item.kind || ""} 通知：<span class="tag ${item.status}">`
-        + `${item.status}</span>${item.message ? " " + escapeHtml(item.message) : ""}</div>`).join("")
+    ? data.notifications.map((item) => `<div>${escapeHtml(item.notification?.title || "通知")}：<span class="tag ${item.status}">`
+        + `${receipt[item.status]}</span>${item.message ? " " + escapeHtml(item.message) : ""}</div>`).join("")
     : "暂无通知记录";
 }
 
 function renderActions(application) {
   const box = $("actions-box");
   box.innerHTML = "";
-  if (application.status === "PENDING" && allowed("APPROVE")) {
+  if (application.status === "PENDING" && $("view").value === "TASKS" && allowed("APPROVE")) {
     const comment = document.createElement("input");
     comment.placeholder = "审批意见（可空）";
     comment.id = "comment";
@@ -376,7 +487,7 @@ function renderActions(application) {
     reject.addEventListener("click", () => submitApproval(application, "REJECT"));
     box.append(comment, approve, reject);
   }
-  if (application.status === "PENDING" && allowed("CANCEL")) {
+  if (application.status === "PENDING" && application.applicantId === state.userId && allowed("CANCEL")) {
     const reason = document.createElement("input");
     reason.placeholder = "撤销原因（可空）";
     reason.id = "cancel-reason";
@@ -402,15 +513,7 @@ async function submitApproval(application, decision) {
     requestId: crypto.randomUUID(),
   };
   if (comment) body.comment = comment;
-  try {
-    const data = await api("m2", "submit_approval", body);
-    const sync = data.seatSync;
-    show(`审批已提交，申请状态 ${data.application.status}`
-      + (sync ? `，整室写回 ${sync.status}` : ""), "ok");
-    await Promise.all([loadList(), loadDetail()]);
-  } catch (error) {
-    show(`审批失败：${error.message}（${error.code}）`);
-  }
+  await send("submit_approval", body);
 }
 
 async function cancelApplication(application) {
@@ -422,16 +525,10 @@ async function cancelApplication(application) {
     requestId: crypto.randomUUID(),
   };
   if (reason) body.reason = reason;
-  try {
-    const data = await api("m2", "cancel_application", body);
-    show(`已撤销，状态 ${data.application.status}`, "ok");
-    await Promise.all([loadList(), loadDetail()]);
-  } catch (error) {
-    show(`撤销失败：${error.message}（${error.code}）`);
-  }
+  await send("cancel_application", body);
 }
 
-async function loadImpact(applicationId) {
+async function loadImpact(applicationId, version) {
   try {
     const data = await api("m2", "get_maintenance_impact", { applicationId });
     const note = document.createElement("div");
@@ -439,12 +536,12 @@ async function loadImpact(applicationId) {
     note.textContent = data.affectedByMaintenance
       ? `维修影响：该教室时段存在维修下架（${data.availability.blockedBy.join("、")}）。`
       : "维修影响：未发现维修下架。";
-    $("notes").prepend(note);
+    if (version === detailVersion) $("notes").prepend(note);
   } catch (error) {
     const note = document.createElement("div");
     note.className = "muted";
     note.textContent = `维修影响查询失败：${error.message}`;
-    $("notes").prepend(note);
+    if (version === detailVersion) $("notes").prepend(note);
   }
 }
 
@@ -454,32 +551,41 @@ function escapeHtml(value) {
   ));
 }
 
-// ------------------------------------------------------------------ 审批配置（F07）
-// 共同规则目前只允许 M1 管理入口的 USER 调用 M2-S08；本页如实显示被拒绝的原因，
-// 不伪造配置数据。若组内决定开放 M2 管理页直连，需要同步修改 backend/shared/access.py。
+let canWriteConfig = false;
+function showConfig(data) {
+  const scopes = configRows("applicationScopes", "申请范围", data.applicationScopes, canWriteConfig);
+  const levels = configRows("approvalLevels", "审批级别", data.approvalLevels, canWriteConfig);
+  $("config-rows").replaceChildren(scopes.element, levels.element);
+  $("config-version").textContent = "当前版本 " + data.version;
+  $("clock").value = data.clockStart ?? "CURRENT_LEVEL";
+  $("timeout").value = data.timeoutSeconds ?? 86400;
+  $("interval").value = data.checkIntervalSeconds ?? 60;
+  $("config-controls").disabled = !canWriteConfig;
+  $("save-config").hidden = !canWriteConfig;
+  $("config-form").hidden = false;
+  $("config-form").onsubmit = event => {
+    event.preventDefault();
+    if (!canWriteConfig) return;
+    try {
+      const body = { applicationScopes: scopes.read(), approvalLevels: levels.read(),
+        clockStart: $("clock").value, timeoutSeconds: Number($("timeout").value),
+        checkIntervalSeconds: Number($("interval").value), expectedVersion: data.version,
+        requestId: crypto.randomUUID() };
+      void send("update_approval_config", body);
+    } catch (error) { $("config-note").textContent = error.message; }
+  };
+}
+
 async function loadConfig() {
-  clearMessage();
-  const box = $("config");
-  box.textContent = "读取中…";
+  $("config-note").textContent = "正在读取配置…";
+  $("config-form").hidden = true;
+  $("load-config").disabled = true;
   try {
-    const data = await api("m2", "get_approval_config", {});
-    box.innerHTML = `
-      <dl class="kv">
-        <dt>配置版本</dt><dd>${data.version}</dd>
-        <dt>申请范围</dt><dd>${(data.applicationScopes || [])
-          .map((s) => `${s.type}${s.id ? "：" + s.id : ""}`).join("、") || "未配置"}</dd>
-        <dt>审批级数</dt><dd>${(data.approvalLevels || []).length} 级</dd>
-        <dt>各级审批人</dt><dd>${(data.approvalLevels || [])
-          .map((lv) => `第${lv.level}级 ${lv.approverId}`).join("；") || "未配置"}</dd>
-        <dt>计时起点</dt><dd>${data.clockStart ?? "未配置"}</dd>
-        <dt>超时秒数</dt><dd>${data.timeoutSeconds ?? "未配置"}</dd>
-        <dt>检查周期</dt><dd>${data.checkIntervalSeconds ?? "未配置"} 秒</dd>
-      </dl>`;
+    showConfig(await api("m2", "get_approval_config", {}));
+    $("config-note").textContent = canWriteConfig ? "" : "当前账号只有查看权限。";
   } catch (error) {
-    box.textContent = error.httpStatus === 403
-      ? "当前规则下该配置只能由 M1 管理入口读取（M2-S08 未对 M2 前端直连开放），因此这里显示为不可用。"
-      : `配置读取失败：${error.message}`;
-  }
+    $("config-note").textContent = "配置读取失败：" + error.message;
+  } finally { $("load-config").disabled = state.busy; }
 }
 
 // ------------------------------------------------------------------ 启动
@@ -487,15 +593,37 @@ async function boot() {
   if (!getCredential()) { location.href = "/login.html"; return; }
   const identity = await loadIdentity();
   if (!identity) return;
-  await Promise.all([loadActions(), loadSpaces()]);
-  await loadList();
+  state.userId = identity.userId;
+  pendingKey = "campusflow.m2.pending." + state.userId;
+  let saved;
+  try { saved = JSON.parse(sessionStorage.getItem(pendingKey)); }
+  catch { show("上次操作的回执无法读取，请先核对申请记录。"); }
+  if (saved?.body?.requestId && Object.hasOwn(operations, saved.name)) state.pending = saved;
+  updatePending();
+  $("retry").addEventListener("click", () => send(state.pending.name, state.pending.body));
+  await loadActions();
+  $("apply-box").hidden = !allowed("SUBMIT");
+  const globalGrant = code => identity.grants.some(
+    grant => grant.permissionCode === code && grant.scope.type === "GLOBAL");
+  canWriteConfig = globalGrant("m2.config.manage");
+  $("config-box").hidden = !allowed("CONFIGURE") || !globalGrant("m2.config.read");
+  $("admin-link").hidden = !globalGrant("m1.config.read");
+  $("load-config").addEventListener("click", loadConfig);
+  const permissions = { OWN: "READ", HANDLED: "READ", MANAGED: "MANAGED_READ", TASKS: "APPROVE" };
+  for (const option of $("view").options) option.disabled = !allowed(permissions[option.value]);
+  $("view").value = allowed("APPROVE") ? "TASKS" : allowed("READ") ? "OWN" : "MANAGED";
+  if (allowed("SUBMIT")) await loadSpaces();
+  if (allowed(permissions[$("view").value])) await loadList();
+  else $("list").textContent = "当前没有可查询的视图。";
   $("submit").addEventListener("click", submitApplication);
   $("check").addEventListener("click", checkAvailability);
-  $("refresh").addEventListener("click", loadList);
-  $("load-config").addEventListener("click", loadConfig);
-  if (allowed("CONFIGURE")) $("config-box").hidden = false;
-  $("view").addEventListener("change", () => { state.selected = null; loadList(); });
-  $("status").addEventListener("change", loadList);
+  for (const id of ["space", "start", "end"]) $(id).addEventListener("input", () => $("availability").textContent = "");
+  const reload = (path) => { resetDetail(); loadList(path); };
+  $("refresh").addEventListener("click", () => reload());
+  $("view").addEventListener("change", () => { $("status").value = ""; reload(); });
+  $("status").addEventListener("change", () => reload());
+  $("prev").addEventListener("click", () => reload(cursors.slice(0, -1)));
+  $("next").addEventListener("click", () => reload([...cursors, nextCursor]));
   $("logout").addEventListener("click", async () => {
     try { await api("d", "logout", { requestId: crypto.randomUUID() }); } catch (_) { /* 忽略 */ }
     clearSession();
@@ -503,7 +631,7 @@ async function boot() {
   });
 }
 
-boot();
+boot().catch(error => show("页面初始化失败：" + error.message));
 </script>
 </body>
 </html>

@@ -49,6 +49,8 @@ allowedScopes 返回该主体对所查权限当前全部有效的原始授权范
 
 授权与角色集合完整替换，空数组清空。新角色为 ACTIVE；停用角色保留历史但不再授权。未知权限、重复授权、无效范围或新增停用角色关联拒绝。已知用户无角色时查询返回空数组和 version=1，修改前先查询版本。
 
+D-F01 本轮确认的补充规则：为防止所有人都无法再管理角色，D-S05 在同一写事务内检查 UPDATE_ROLE、DISABLE_ROLE 和 SET_USER_ROLES 的结果。至少一个启用账号须通过启用角色保有 GLOBAL 范围的 d.rbac.manage 权限，否则返回 CONFLICT，回滚本次修改，不增加版本也不保存成功回执。允许先交接管理权限再撤销自己的权限。M1 沿用现有错误处理，接口字段不变。
+
 D-S05实现细化：上述九种operation各自声明严格输入与完整返回；可省筛选/cursor不接受显式null，类型不自动转换，未知字段拒绝。仅可信M1的USER可调用，查询需当前d.rbac.read的GLOBAL授权，变更需当前d.rbac.manage的GLOBAL授权，两项分别检查；局部授权、SYSTEM、其他模块和直接前端不能替代。每次重新读取当前用户启用状态和有效角色授权，包括原成功请求重试；已有会话立即读取最新授权，撤销自身管理权限后后续查询/重试也可能被拒绝。
 
 CREATE_ROLE产生新稳定roleId、ACTIVE、version=1，name为非空白显示名称，不以名称作为唯一标识。UPDATE_ROLE完整替换name、status和grants，可重新启用角色；DISABLE_ROLE仅停用并保留其授权与用户关联。GET_ROLE/LIST_ROLES返回这些历史定义，S02/S04继续只使用ACTIVE角色。授权按(permissionCode,scope.type,scope.id)去重校验，重复项拒绝；未知权限/院系/空间返回NOT_FOUND，权限目录不允许的范围类型返回INVALID_ARGUMENT。GLOBAL的id必须null，DEPARTMENT/SPACE必须引用既有记录，历史保留的空间仍可引用。相同权限的不同有效范围可并存，不自动合并。
@@ -155,7 +157,7 @@ BY_IDS 保留输入顺序和重复项；空 userIds 在调用权限及引用校�
 | M2 | M2_APPROVAL_PENDING、M2_APPROVED、M2_REJECTED、M2_TIMEOUT_CANCELLED、M2_CANCELLED |
 | M3 | M3_ASSIGNED、M3_REPAIR_STARTED、M3_TIMEOUT_ESCALATED、M3_ACCEPTANCE_PENDING、M3_ACCEPTANCE_RESULT、M3_CANCELLED |
 
-来源必须匹配可信模块。收件人非空、不重复；传用户标识，不传邮箱。受理不等于送达，SUBMITTED 仅渠道接受；地址缺失、账号禁用分别返回失败原因。初始额外重试上限为 2；仅明确暂时失败可有限重试，UNKNOWN 不自动重发。
+来源必须匹配可信模块。收件人非空、不重复；传用户标识，不传邮箱。受理不等于送达，SUBMITTED 仅渠道接受；地址缺失、账号禁用分别返回失败原因。临时失败和结果未知按收件人共享额外重试额度，默认 2 次。已接收但响应丢失时，重试可能使收件人收到重复邮件。
 
 ### D-S10 查通知 get_notification(input)／原模块、授权管理入口
 
@@ -167,7 +169,7 @@ D 通知数据准备：notifications 保存来源、原请求号、业务关联�
 
 通知来源与 kind 对应既有目录；请求收件人非空且无重复，title/body 非空白、最多2000字符，title不接受换行，body保留正文换行。S10仅接受一个查询编号，可省字段不接受显式null。发送接口同时核验可信来源、当前权限、真实引用和幂等输入，输入模型不替代来源认证。
 
-持久化区分 PENDING、SENDING、SUBMITTED、FAILED、UNKNOWN。尝试次数为0时 lastAttemptAt=null；SENDING/SUBMITTED/UNKNOWN 必须已有一次实际尝试记录，不能把刚受理写成已提交。投递中保留单次处理令牌和有效租约，多进程互斥领取、超时后记录UNKNOWN且不自动重发。明确暂时失败才允许安排下次尝试；地址缺失或账号禁用可以在未尝试时记录FAILED。S09/S10已接入受理与查询，SMTP及后台任务已接入D入口；实际投递状态以持久记录为准，不能用代码已接入代替真实收信验收。
+持久化区分 PENDING、SENDING、SUBMITTED、FAILED、UNKNOWN。尝试次数为0时 lastAttemptAt=null；SENDING/SUBMITTED/UNKNOWN 必须已有一次实际尝试记录，不能把刚受理写成已提交。投递中保留单次处理令牌和有效租约，多进程互斥领取。临时失败或结果未知且仍有额度时，记录 PENDING、最近原因和下次尝试时间。额度耗尽时按最后结果记 FAILED 或 UNKNOWN。地址缺失或账号禁用可以在未尝试时记录FAILED。S09/S10已接入受理与查询，SMTP及后台任务已接入D入口；实际投递状态以持久记录为准，不能用代码已接入代替真实收信验收。
 
 D-S09/S10 实现补充：S09仅可信M1/M2/M3可调用，sourceModule必须与可信来源一致，USER/SYSTEM分别按当前d.notify.send授权核验；spaceId=null要求GLOBAL权限，其他目标复用S04的范围覆盖及引用检查。已保留的停用/注销空间可用于历史业务通知。未知收件人整批NOT_FOUND且不留通知；已存在但停用、缺地址、地址不合法的收件人分别保存FAILED/ACCOUNT_DISABLED、EMAIL_MISSING、EMAIL_INVALID，其他人保存PENDING/QUEUED、attemptCount=0、lastAttemptAt=null；顺序与输入一致。邮箱采用单一ASCII addr-spec，不接受显示名、控制符或国际化地址，这是本版渠道能力补充。业务内容、收件人业务关系和通知触发时机仍由调用模块负责。
 
@@ -180,8 +182,8 @@ D-S09后台投递补充（内部实现，不增加公开接口）：
 
 - D启动时通过共同create_app的tick入口调度；同步数据库与SMTP放入工作线程，单轮最多尝试10个收件人，轮间休息1秒。多进程使用FOR UPDATE SKIP LOCKED逐条领取已到期PENDING；先提交SENDING、尝试次数、最后尝试时间、唯一令牌及120秒租约，再执行SMTP。网络调用期间不持有数据库事务或行锁。领取提交未确认时不发送；领取前再次检查账号启用状态，邮箱沿用受理快照。
 - 每个收件人单独SMTP会话和MIME邮件，不把其他收件人放入To/Cc/Bcc。标题和正文UTF-8纯文本，正文保留换行；Message-ID按通知与收件人稳定生成，供追踪，不依赖邮件服务按此去重。最终DATA收到250才记录SUBMITTED/SMTP_ACCEPTED；不等于已进入真实用户收件箱。
-- 明确4xx或正文发送前的连接失败可有限重试；延迟为5、10、20、40、80秒，受通知保存的0—5次额外上限约束，总尝试最多6次。明确5xx、证书错误、不支持所需TLS/认证则FAILED。自发起DATA起断线、超时或损坏响应保守记UNKNOWN；仅Python 3.12明确的DATA初始拒绝及收到的最终4xx/5xx按已拒绝处理。UNKNOWN、FAILED、SUBMITTED不再自动领取。
-- 完成结果必须匹配SENDING及本次令牌；租约已到期则保守转UNKNOWN。进程退出或结果持久化失败后保留SENDING，租约到期转UNKNOWN，绝不把过期任务回收为PENDING；晚到回执不覆盖终态。停机取消调度不保证已进入线程的SMTP立即中止，这也是保留租约和UNKNOWN的原因。存储与配置异常使workerError=true并记录受控日志；日志含D/S09、可定位的通知/requestId及原因，不写邮箱、正文、凭据或原始SMTP异常。正常明确拒绝是该收件人的业务结果，不等同后台崩溃。
+- 明确4xx、正文发送前连接失败及投递结果未知共用额外重试额度。延迟为5、10、20、40、80秒，受通知保存的0—5次额外上限约束，总尝试最多6次。明确5xx、证书错误、不支持所需TLS/认证则FAILED。自发起DATA起断线、超时或损坏响应均视为结果未知，在剩余额度内自动重试。仅Python 3.12明确的DATA初始拒绝及收到的最终4xx/5xx按已拒绝处理。UNKNOWN、FAILED、SUBMITTED不再自动领取。
+- 完成结果必须匹配SENDING及本次令牌；进程退出或结果持久化失败后保留 SENDING 至租约到期。租约到期按结果未知结算一次，有剩余额度则安排重试，否则记 UNKNOWN。旧令牌失效，迟到的回执不能覆盖新结果。停机取消调度不保证已进入线程的SMTP立即中止，这也是保留租约和UNKNOWN的原因。存储与配置异常使workerError=true并记录受控日志；日志含D/S09、可定位的通知/requestId及原因，不写邮箱、正文、凭据或原始SMTP异常。正常明确拒绝是该收件人的业务结果，不等同后台崩溃。
 - 读取已有SMTP_HOST/PORT/FROM/USERNAME/PASSWORD；可选SMTP_SECURITY为none/starttls/ssl。APP_ENV=test且主机为127.0.0.1/localhost/::1/mailpit时默认none，仅无认证本地测试允许明文；其他主机默认STARTTLS并校验证书，不能自动降级。现有本地Mailpit的1025/8025配置可直接沿用，无需新增迁移或重复seed。
 - 使用共同utc_now：固定TEST_CLOCK_FILE时，正常首发照常处理，但重试和租约到期随测试时钟推进，墙上时间流逝不改变它；不得为恢复邮件重置现有测试时钟或手工重排UNKNOWN。接口测试暂停真实后台轮询以保护开发数据；worker专项测试显式恢复真实业务，使用隔离PostgreSQL、独立连接并发及SMTP边界替身。真实Mailpit验收另检查持久状态、原始MIME和重复请求不增发。
 
@@ -207,7 +209,9 @@ D-S11 实现细化：APPEND、GET、LIST分别声明严格输入；可省字段�
 
 新增audit_events表及迁移d_d34b70ea2c91，承接d_c8215f90e4ab；数据库约束来源/状态/核验归属、用户和空间外键，并唯一约束(source_module,request_id)。追加使用同来源同请求号的事务锁串行化；再次核验当前权限后，同业务输入返回首次事件和原verifiedBy，USER/SYSTEM切换不改变首次记录，其他输入变化返回REQUEST_ID_REUSED。不同来源可使用相同请求号；记录和幂等输入在同一事务写入，提交后才确认成功。不增加更新、删除端点；此处不宣称特权数据库账号无法改写记录。
 
-GET/LIST先检查当前d.audit.read：SYSTEM只读自己的来源，显式指定其他来源返回FORBIDDEN，按其他来源auditId查询返回NOT_FOUND；USER管理查询允许跨来源及直接前端调用。权限范围先进入SQL筛选再分页，GLOBAL覆盖全部，DEPARTMENT覆盖当前属于该院系的空间，SPACE仅覆盖本空间，局部范围不含spaceId=null事件。GET必须且只能提供auditId或requestId；请求号对应多个当前可见来源时返回CONFLICT，须补sourceModule或改用auditId，不把不可见记录算入歧义。指定记录存在但超出当前范围返回FORBIDDEN。公开APPEND不接受sourceModule=D；查询保留D枚举，供今后内部事件使用，本批不自动产生D来源事件。
+GET/LIST先检查当前d.audit.read：SYSTEM只读自己的来源，显式指定其他来源返回FORBIDDEN，按其他来源auditId查询返回NOT_FOUND；USER管理查询允许跨来源及直接前端调用。权限范围先进入SQL筛选再分页，GLOBAL覆盖全部，DEPARTMENT覆盖当前属于该院系的空间，SPACE仅覆盖本空间，局部范围不含spaceId=null事件。GET必须且只能提供auditId或requestId；请求号对应多个当前可见来源时返回CONFLICT，须补sourceModule或改用auditId，不把不可见记录算入歧义。指定记录存在但超出当前范围返回FORBIDDEN。公开APPEND不接受sourceModule=D；D 来源由内部管理回执提供。
+
+D-F04 复核补充：管理员经 M1 进行的角色、授权与公共设置变更，原来仅保留成功回执。D-S11 现将 D-S05、D-S12 的持久化成功回执与业务审计记录一同查询，来源和核验方均为 D。沿用回执中的操作者及变更时间，用户角色分配按目标用户编号查询，角色定义按目标角色编号查询，公共设置使用 public-config。请求编号分别加 S05: 或 S12: 前缀以区分接口，审计编号为 aud-d- 加该请求编号。此类记录不关联教室，需要全局审计查询权限。回执随业务事务保存，查询恢复后可直接查看历史成功记录，须保留原回执。不暴露原始请求、角色授权明细或密码，外部模块不能以 D 名义追加记录。
 
 LIST的多个筛选取交集；显式spaceId须存在且在当前权限范围，actorUserId须为既有用户，未知引用返回NOT_FOUND；其他无匹配条件返回空列表。时间窗口为[timeFrom,timeTo)，两端同传时必须前者小于后者。按(occurredAt,auditId)降序，以最后一条的组合键续查，limit默认20、范围1—100。签名游标绑定全部筛选、limit、当前主体、可信来源及当前有效授权，换条件、换主体、授权范围变化或篡改返回INVALID_ARGUMENT，全部读取权限撤销返回FORBIDDEN。每页读取当前数据，不承诺跨页历史快照；新增补报或空间归属变化后可从第一页重查。
 
@@ -229,7 +233,7 @@ D-S12 实现细化：GET 与 UPDATE 使用严格判别输入，只接受 M1 转�
 
 更新锁定该配置行，等待后核验当前用户权限，再查询本服务的原请求结果、核对输入与版本。成功更新和原请求结果在同一事务保存，提交后才确认；新请求即使参数相同也增加一次版本。请求编号空间固定为 (m1, manage_public_config, requestId)，不同 M1 用户共用，仍各自需要当前管理权限。原请求且输入一致时返回当次保存的完整结果，不因旧 expectedVersion 拒绝、不覆盖后续版本；输入变化（含 expectedVersion）返回 REQUEST_ID_REUSED，新请求的版本不符返回 CONFLICT。拒绝或回滚的请求不留下成功记录。并发重复请求只生效一次，不同请求竞争同一版本只能一个成功。存储或提交失败返回 UNAVAILABLE，结果未确认时保留原请求编号，不自动换号重试。
 
-S12只更新公共设置；S09受理时复制重试上限到通知，投递任务沿用该快照，旧通知不随设置改变，UNKNOWN不自动重发。S12不调用邮件设施、不修改既有通知、不增加公开字段；M1管理入口的真实联调仍待完成。
+S12只更新公共设置；S09受理时复制重试上限到通知，投递任务沿用该快照，旧通知不随设置改变。临时失败与结果未知共用该额度，已结束的历史通知不会被重排。S12不调用邮件设施、不修改既有通知、不增加公开字段；M1管理入口的真实联调仍待完成。
 
 ## 5. 调用权限
 

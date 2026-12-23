@@ -95,7 +95,11 @@ function syncLine(parent, sync) {
   const box = element('div', '维修限制：' + syncNames[sync.status], 'sync');
   if (sync.result?.currentLimit) box.append(element('div', '本工单限制：' + (sync.result.currentLimit.state === 'ACTIVE' ? '生效中' : '已解除') + '（核实于 ' + dateText(sync.checkedAt) + '）'));
   box.append(element('div', sync.message));
-  if (sync.status === 'UNKNOWN') box.append(element('div','工单进度已保存，限制结果仍需核实。'));
+  if (['PENDING', 'UNKNOWN'].includes(sync.status)) {
+    box.append(element('div','工单进度已保存，限制结果仍需核实。请稍后刷新。'));
+  } else if (sync.status === 'SUCCESS' && sync.result?.currentLimit?.state === 'RELEASED') {
+    box.append(element('div','仅解除本工单的限制。其他维修或整室占用仍可能生效，已取消的预约不会自动恢复。'));
+  }
   parent.append(box);
 }
 function card(work, detail=null) {
@@ -122,19 +126,39 @@ async function loadLocations(confirmation='') {
   if (generation !== locationLoad) return;
   const selected = $('report-space').value;
   $('report-space').replaceChildren(option('','请选择报修教室'));
-  for (const space of spaces) $('report-space').append(option(space.spaceId,space.name + ' · ' + space.location));
+  for (const space of spaces) {
+    const label = space.name + ' · ' + space.location + (space.enabled ? '' : '（暂停预约，仍可报修）');
+    $('report-space').append(option(space.spaceId, label));
+  }
   if (spaces.some(space => space.spaceId === selected)) $('report-space').value = selected;
   if (!spaces.length) notice(confirmation + '当前账号没有可报修的教室。');
 }
+function resetPage(name) {
+  loads[name] = (loads[name] || 0) + 1;
+  pages[name] = null;
+  $(name+'-list').replaceChildren();
+  $(name+'-next').hidden = true;
+}
+
 async function loadPage(name, fn, input, render, append=false) {
-  const generation = loads[name] = (loads[name] || 0) + 1;
+  if (!append) resetPage(name);
+  const generation = ++loads[name];
   const cursor = append ? pages[name]?.cursor : null;
-  const data = await auth.api('m3',fn,{...input,limit:20,...(cursor ? {cursor} : {})});
-  if (generation !== loads[name]) return;
-  const container=$(name+'-list'); if (!append) container.replaceChildren();
-  if (!data.items.length && !append) empty(container);
-  for (const item of data.items) container.append(render(item));
-  pages[name]={input,cursor:data.nextCursor}; $(name+'-next').hidden=!data.nextCursor;
+  const next = $(name+'-next');
+  next.disabled = true;
+  try {
+    const data = await auth.api('m3', fn, {...input, limit:20, ...(cursor ? {cursor} : {})});
+    if (generation !== loads[name]) return;
+    const container = $(name+'-list');
+    if (!data.items.length && !append) empty(container);
+    for (const item of data.items) container.append(render(item));
+    pages[name] = {input, cursor:data.nextCursor};
+    next.hidden = !data.nextCursor;
+  } catch (error) {
+    if (generation === loads[name]) throw error;
+  } finally {
+    if (generation === loads[name]) next.disabled = false;
+  }
 }
 function simpleAction(label, fn, work, extra={}, fields=null) {
   return button(label, async () => {
@@ -227,12 +251,23 @@ $('report-form').onsubmit=event=>{event.preventDefault();safely(async()=>{
   const submit=event.target.querySelector('button');submit.disabled=true;
   try{await sendMutation('report_fault',{spaceId:$('report-space').value,faultLocation:$('fault-location').value,description:$('description').value});$('fault-location').value='';$('description').value='';}finally{submit.disabled=false;}
 });};
+for (const name of ['orders','tasks']) {
+  $(name+'-form').addEventListener('change', () => resetPage(name));
+}
 $('orders-form').onsubmit=event=>{event.preventDefault();safely(refresh);};
 $('tasks-form').onsubmit=event=>{event.preventDefault();safely(refresh);};
 $('dispatch-refresh').onclick=()=>safely(refresh);
 for (const [name,fn,render] of [['orders','get_work_orders',renderOrder],['tasks','get_work_tasks',renderTask],['dispatch','get_dispatch_tasks',renderDispatch]]) $(name+'-next').onclick=()=>safely(()=>loadPage(name,fn,pages[name].input,render,true));
+let statsVersion = 0;
+function resetStats() {
+  $('stats-result').replaceChildren();
+  return ++statsVersion;
+}
+$('stats-form').addEventListener('change', resetStats);
 $('stats-form').onsubmit=event=>{event.preventDefault();safely(async()=>{
+  const generation = resetStats();
   const data=await auth.api('m3','get_maintenance_stats',range($('stats-from').value,$('stats-to').value));
+  if (generation !== statsVersion) return;
   const box=element('div',undefined,'stats');
   for (const [label,value] of [['工单总数',data.totalCount],['超时工单',data.overdueCount],['平均维修时长',data.averageRepairSeconds===null?'暂无样本':(data.averageRepairSeconds/3600).toFixed(1)+' 小时']]) {const tile=element('div',label,'stat');tile.append(element('strong',String(value)));box.append(tile);}
   $('stats-result').replaceChildren(box,element('p','时长样本：'+data.sampleCount+' 单 · 统计于 '+dateText(data.checkedAt),'muted'));

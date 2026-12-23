@@ -78,7 +78,11 @@ def test_claim_is_durable_before_smtp_and_query_reports_completion(worker_db, mo
 
 
 @pytest.mark.parametrize('retry_limit', [0, 2, 5])
-def test_only_due_retries_and_acceptance_snapshot_limit(worker_db, monkeypatch, retry_limit):
+@pytest.mark.parametrize('outcome,reason,final', [
+    ('TEMPORARY_FAILURE', 'SMTP_RCPT_450', 'FAILED'),
+    ('UNKNOWN', 'SMTP_RESULT_UNKNOWN', 'UNKNOWN'),
+])
+def test_only_due_retries_and_acceptance_snapshot_limit(worker_db, monkeypatch, retry_limit, outcome, reason, final):
     with worker_db() as db, db.begin():
         db.get(PublicConfig, 1).notification_retry_limit = retry_limit
     enqueue()
@@ -87,7 +91,7 @@ def test_only_due_retries_and_acceptance_snapshot_limit(worker_db, monkeypatch, 
     calls = []
     def send(**kwargs):
         calls.append(kwargs['delivery_id'])
-        return MailResult('TEMPORARY_FAILURE', 'SMTP_RCPT_450')
+        return MailResult(outcome, reason)
     monkeypatch.setattr(worker, 'send_email', send)
     for attempt in range(1, retry_limit + 2):
         assert worker.run_batch() == 1
@@ -100,30 +104,64 @@ def test_only_due_retries_and_acceptance_snapshot_limit(worker_db, monkeypatch, 
             assert worker.run_batch() == 0
             advance(monkeypatch, row.next_attempt_at)
         else:
-            assert row.status == 'FAILED' and row.next_attempt_at is None
+            assert row.status == final and row.reason == reason and row.next_attempt_at is None
+            assert enqueue()['deliveries'][0]['status'] == final
     advance(monkeypatch, START + timedelta(days=1))
     assert worker.run_batch() == 0
     assert len(calls) == retry_limit + 1 and len(set(calls)) == 1
 
 
-@pytest.mark.parametrize('outcome,status', [('PERMANENT_FAILURE', 'FAILED'), ('UNKNOWN', 'UNKNOWN')])
-def test_terminal_failures_never_retry(worker_db, monkeypatch, outcome, status):
+def test_permanent_failure_never_retries(worker_db, monkeypatch):
     enqueue()
     calls = []
     def send(**kwargs):
         calls.append(1)
-        return MailResult(outcome, 'SMTP_TEST_RESULT')
+        return MailResult('PERMANENT_FAILURE', 'SMTP_TEST_RESULT')
     monkeypatch.setattr(worker, 'send_email', send)
     assert worker.run_batch() == 1
     advance(monkeypatch, START + timedelta(days=1))
     assert worker.run_batch() == 0 and calls == [1]
-    assert delivery(worker_db).status == status
-    assert enqueue()['deliveries'][0]['status'] == status
+    assert delivery(worker_db).status == 'FAILED'
+    assert enqueue()['deliveries'][0]['status'] == 'FAILED'
+
+
+@pytest.mark.parametrize('last,final', [
+    ('SUBMITTED', 'SUBMITTED'), ('UNKNOWN', 'UNKNOWN'), ('TEMPORARY_FAILURE', 'FAILED'),
+])
+def test_unknown_and_temporary_share_budget_across_replays(worker_db, monkeypatch, last, final):
+    accepted = enqueue()
+    results = iter([MailResult('UNKNOWN', 'SMTP_RESULT_UNKNOWN'),
+                    MailResult('TEMPORARY_FAILURE', 'SMTP_RCPT_450'), MailResult(last, 'LAST')])
+    calls = []
+    def send(**kwargs):
+        assert kwargs['retry_business_id'] == (accepted['businessId'] if calls else None)
+        assert kwargs['body'] == accepted['body']
+        calls.append(kwargs['delivery_id'])
+        return next(results)
+    monkeypatch.setattr(worker, 'send_email', send)
+    for attempt, seconds in enumerate((5, 10), start=1):
+        assert worker.run_batch() == 1
+        row = delivery(worker_db)
+        assert row.status == 'PENDING' and row.attempt_count == attempt
+        assert row.next_attempt_at == row.last_attempt_at + timedelta(seconds=seconds)
+        replay = enqueue()
+        assert replay['notificationId'] == accepted['notificationId']
+        assert replay['body'] == accepted['body'] and replay['businessId'] == accepted['businessId']
+        assert replay['deliveries'][0]['attemptCount'] == attempt
+        assert worker.run_batch() == 0
+        advance(monkeypatch, row.next_attempt_at)
+    assert worker.run_batch() == 1
+    row = delivery(worker_db)
+    assert (row.status, row.attempt_count, row.reason, row.next_attempt_at) == (final, 3, 'LAST', None)
+    assert enqueue()['deliveries'][0]['status'] == final
+    advance(monkeypatch, START + timedelta(days=1))
+    assert worker.run_batch() == 0 and len(calls) == 3 and len(set(calls)) == 1
 
 
 def test_each_recipient_has_independent_outcome(worker_db, monkeypatch):
     enqueue(recipients=['u-student1', 'u-student2'])
-    responses = iter([MailResult('SUBMITTED', 'SMTP_ACCEPTED'), MailResult('UNKNOWN', 'SMTP_RESULT_UNKNOWN')])
+    responses = iter([MailResult('SUBMITTED', 'SMTP_ACCEPTED'), MailResult('UNKNOWN', 'SMTP_RESULT_UNKNOWN'),
+                      MailResult('SUBMITTED', 'SMTP_ACCEPTED')])
     seen = []
     def send(**kwargs):
         seen.append(kwargs)
@@ -131,7 +169,13 @@ def test_each_recipient_has_independent_outcome(worker_db, monkeypatch):
     monkeypatch.setattr(worker, 'send_email', send)
     assert worker.run_batch() == 2
     assert delivery(worker_db).status == 'SUBMITTED'
-    assert delivery(worker_db, 'u-student2').status == 'UNKNOWN'
+    pending = delivery(worker_db, 'u-student2')
+    assert pending.status == 'PENDING' and pending.reason == 'SMTP_RESULT_UNKNOWN'
+    advance(monkeypatch, pending.next_attempt_at)
+    assert worker.run_batch() == 1
+    assert seen[2]['recipient'] == seen[1]['recipient']
+    assert delivery(worker_db, 'u-student2').status == 'SUBMITTED'
+    assert delivery(worker_db).attempt_count == 1
     assert len({r['recipient'] for r in seen}) == 2
     assert len({r['delivery_id'] for r in seen}) == 2
 
@@ -182,7 +226,7 @@ def test_stale_token_cannot_complete_claim(worker_db):
 
 
 @pytest.mark.parametrize('recover_first', [True, False])
-def test_crash_or_expired_claim_becomes_unknown_never_reclaimed(worker_db, monkeypatch, recover_first):
+def test_expired_claim_retries_with_new_token_and_shared_limit(worker_db, monkeypatch, recover_first):
     enqueue()
     claim = worker.claim_one()
     advance(monkeypatch, START + timedelta(seconds=worker.LEASE_SECONDS - 1))
@@ -195,7 +239,21 @@ def test_crash_or_expired_claim_becomes_unknown_never_reclaimed(worker_db, monke
         assert worker.finish(claim, MailResult('SUBMITTED', 'SMTP_ACCEPTED'))
     assert worker.expire_leases() == 0 and worker.run_batch() == 0
     row = delivery(worker_db)
-    assert (row.status, row.reason, row.attempt_count) == ('UNKNOWN', 'WORKER_LEASE_EXPIRED', 1)
+    assert (row.status, row.reason, row.attempt_count) == ('PENDING', 'WORKER_LEASE_EXPIRED', 1)
+    assert row.next_attempt_at == START + timedelta(seconds=worker.LEASE_SECONDS + 5)
+    advance(monkeypatch, row.next_attempt_at)
+    second = worker.claim_one()
+    assert second.token != claim.token and second.delivery_id == claim.delivery_id
+    assert not worker.finish(claim, MailResult('SUBMITTED', 'late'))
+    assert worker.finish(second, MailResult('TEMPORARY_FAILURE', 'SMTP_RCPT_450'))
+    advance(monkeypatch, delivery(worker_db).next_attempt_at)
+    third = worker.claim_one()
+    advance(monkeypatch, delivery(worker_db).lease_expires_at)
+    assert worker.expire_leases() == 1
+    assert not worker.finish(third, MailResult('SUBMITTED', 'late'))
+    row = delivery(worker_db)
+    assert (row.status, row.reason, row.attempt_count) == ('UNKNOWN', 'WORKER_LEASE_EXPIRED', 3)
+    assert row.next_attempt_at is None and worker.run_batch() == 0
 
 
 def test_invalid_config_preserves_pending_and_logs_no_exception_content(worker_db, monkeypatch, caplog):
@@ -209,14 +267,16 @@ def test_invalid_config_preserves_pending_and_logs_no_exception_content(worker_d
     assert 'MailConfigurationError' in caplog.text and 'PASSWORD' not in caplog.text
 
 
-def test_unexpected_transport_failure_is_unknown_and_visible(worker_db, monkeypatch, caplog):
+def test_unexpected_transport_failure_is_retried_and_visible(worker_db, monkeypatch, caplog):
     enqueue()
     def fail(**kwargs):
         raise ValueError('secret@example.test PASSWORD')
     monkeypatch.setattr(worker, 'send_email', fail)
     with pytest.raises(RuntimeError):
         worker.run_batch()
-    assert delivery(worker_db).status == 'UNKNOWN'
+    row = delivery(worker_db)
+    assert (row.status, row.reason) == ('PENDING', 'TRANSPORT_EXCEPTION')
+    assert row.next_attempt_at == START + timedelta(seconds=5)
     assert 'worker-notice' in caplog.text and 'TRANSPORT_EXCEPTION_ValueError' in caplog.text
     assert 'PASSWORD' not in caplog.text and 'secret@example.test' not in caplog.text
 
@@ -238,7 +298,7 @@ def test_claim_commit_failure_never_calls_smtp(worker_db, monkeypatch):
     assert delivery(worker_db).attempt_count == 0
 
 
-def test_result_persistence_failure_leaves_sending_then_unknown(worker_db, monkeypatch):
+def test_result_persistence_failure_waits_for_lease_then_retries(worker_db, monkeypatch):
     enqueue()
     calls = []
     original_factory = worker.session_factory
@@ -261,7 +321,13 @@ def test_result_persistence_failure_leaves_sending_then_unknown(worker_db, monke
     monkeypatch.setattr(worker, 'session_factory', original_factory)
     advance(monkeypatch, START + timedelta(seconds=worker.LEASE_SECONDS))
     assert worker.run_batch() == 0 and calls == [1]
-    assert delivery(worker_db).status == 'UNKNOWN'
+    row = delivery(worker_db)
+    assert (row.status, row.reason) == ('PENDING', 'WORKER_LEASE_EXPIRED')
+    advance(monkeypatch, row.next_attempt_at)
+    monkeypatch.setattr(worker, 'send_email', lambda **kw: MailResult('SUBMITTED', 'SMTP_ACCEPTED'))
+    assert worker.run_batch() == 1
+    row = delivery(worker_db)
+    assert (row.status, row.attempt_count) == ('SUBMITTED', 2)
 
 
 def test_bounded_batch_leaves_remaining_jobs_pending(worker_db, monkeypatch):
