@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -74,7 +75,7 @@ def post(module, function, body, token):
 
 
 @contextmanager
-def delayed_people_proxy():
+def delayed_people_proxy(bind_host="127.0.0.1"):
     """仅延迟真实D人员核验响应，确保两个审批请求实际重叠。"""
     held, release, used = Event(), Event(), Event()
     claim = Lock()
@@ -99,7 +100,7 @@ def delayed_people_proxy():
             self.send_header("Content-Length", str(len(response.content)))
             self.end_headers()
             self.wfile.write(response.content)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer((bind_host, 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True); thread.start()
     try:
         yield server.server_port, held, release
@@ -107,7 +108,25 @@ def delayed_people_proxy():
         release.set(); server.shutdown(); server.server_close(); thread.join(3)
 
 
+def proxy_hosts(compose):
+    # Docker Desktop forwards host.docker.internal to localhost. On the Linux
+    # runner, listen only on the private bridge of this disposable Compose stack.
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_OS") != "Linux":
+        return "127.0.0.1", "host.docker.internal"
+    project = os.environ["CAMPUSFLOW_TEST_PROJECT"]
+    ident = compose("ps", "-q", "m2").strip()
+    assert ident and project.startswith("campusflow23-test-")
+    networks = subprocess.check_output([
+        os.environ.get("CAMPUSFLOW_TEST_DOCKER", "docker"), "inspect",
+        "--format", "{{json .NetworkSettings.Networks}}", ident,
+    ], text=True, timeout=10)
+    gateway = IPv4Address(json.loads(networks)[project + "_default"]["Gateway"])
+    assert gateway.is_private and not gateway.is_unspecified and not gateway.is_loopback
+    return str(gateway), str(gateway)
+
+
 def test_overlapping_approvals_do_not_block_server(compose):
+    bind_host, proxy_host = proxy_hosts(compose)
     space, _ = private_room()
     student, approver = login("student1"), login("approver1")
     app = call("m2", "submit_application", {"spaceId": space, **slot(),
@@ -116,9 +135,9 @@ def test_overlapping_approvals_do_not_block_server(compose):
             "expectedVersion": app["version"], "requestId": rid()}
     override = ROOT / "tmp" / ("fault-" + rid() + ".json")
     try:
-        with delayed_people_proxy() as (port, held, release):
+        with delayed_people_proxy(bind_host) as (port, held, release):
             override.write_text(json.dumps({"services": {"m2": {"environment": {
-                "D_BASE_URL": f"http://host.docker.internal:{port}"}}}}), encoding="utf-8")
+                "D_BASE_URL": f"http://{proxy_host}:{port}"}}}}), encoding="utf-8")
             compose("up", "-d", "--no-deps", "--force-recreate", "m2", override=override)
             ready("m2")
             with ThreadPoolExecutor(max_workers=2) as pool:

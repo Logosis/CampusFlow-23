@@ -1,0 +1,83 @@
+name: CampusFlow staging
+
+on:
+  workflow_run:
+    workflows: ["CampusFlow CI"]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: campusflow23-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-24.04
+    environment: staging
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Refuse superseded releases and validate configuration
+        env:
+          REVISION: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          python3 scripts/deploy_test.py --check
+          git archive --format=tar.gz -o "$RUNNER_TEMP/release.tar.gz" HEAD -- \
+            backend frontend infra scripts tests/fixtures Dockerfile .dockerignore \
+            alembic.ini pyproject.toml uv.lock compose.yaml compose.staging.yaml
+          mkdir "$RUNNER_TEMP/bundle"
+          mv "$RUNNER_TEMP/release.tar.gz" "$RUNNER_TEMP/bundle/"
+          cd "$RUNNER_TEMP/bundle"
+          python "$GITHUB_WORKSPACE/scripts/bundle_staging.py"
+      - name: Install the tested release on the staging host
+        env:
+          REVISION: ${{ github.event.workflow_run.head_sha }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_KEY: ${{ secrets.STAGING_KEY }}
+          STAGING_KNOWN_HOSTS: ${{ secrets.STAGING_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$STAGING_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$STAGING_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          : "${STAGING_KEY:?STAGING_KEY missing}" "${STAGING_KNOWN_HOSTS:?STAGING_KNOWN_HOSTS missing}"
+          umask 077
+          key="$RUNNER_TEMP/staging_key"
+          hosts="$RUNNER_TEMP/staging_hosts"
+          trap 'rm -f -- "$key" "$hosts"' EXIT
+          printf '%s\n' "$STAGING_KEY" > "$key"
+          printf '%s\n' "$STAGING_KNOWN_HOSTS" > "$hosts"
+          unset STAGING_KEY STAGING_KNOWN_HOSTS
+          bundle="$RUNNER_TEMP/bundle/staging.tar"
+          digest=$(sha256sum "$bundle" | cut -d' ' -f1)
+          test "$(GH_TOKEN='${{ github.token }}' gh api 'repos/${{ github.repository }}/commits/main' --jq .sha)" = "$REVISION"
+          ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$hosts" -o ConnectTimeout=15 -i "$key" \
+            "$STAGING_USER@$STAGING_HOST" "set -eu
+              umask 077
+              mkdir -p campusflow-staging/releases
+              cd campusflow-staging/releases
+              release=\$(mktemp -d '$REVISION.XXXXXXXX')
+              cd \"\$release\"
+              cat > staging.tar
+              echo '$digest  staging.tar' | sha256sum -c -
+              (umask 022 && tar -xf staging.tar && tar -xzf release.tar.gz)
+              printf '%s\\n' '$REVISION' > REVISION
+              python3 fast.py" < "$bundle"
