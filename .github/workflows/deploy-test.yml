@@ -1,6 +1,15 @@
 name: CampusFlow staging
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-test.yml
+      - compose.staging.yaml
+      - compose.yaml
+      - scripts/*staging*.py
+      - scripts/package_staging.sh
+      - scripts/deploy_test.py
   workflow_run:
     workflows: ["CampusFlow CI"]
     branches: [main]
@@ -10,12 +19,39 @@ permissions:
   contents: read
 
 concurrency:
-  group: campusflow23-staging
+  group: campusflow23-staging-${{ github.event.pull_request.number || 'deploy' }}
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check staging package without deployment credentials
+        run: |
+          bash scripts/package_staging.sh
+          python - <<'PY'
+          from pathlib import Path
+          import os, tempfile
+          from scripts.staging_receiver import unpack
+          with tempfile.TemporaryDirectory() as tmp:
+              folder = Path(tmp)
+              with (Path(os.environ["RUNNER_TEMP"]) / "bundle/staging.tar").open("rb") as stream:
+                  unpack(stream, folder, outer=True)
+              unpack(folder / "release.tar.gz", folder)
+              assert (folder / "frontend/index.html").is_file()
+              assert (folder / "scripts/container_start.py").is_file()
+          PY
   deploy:
     if: >-
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
@@ -36,14 +72,7 @@ jobs:
           REVISION: ${{ github.event.workflow_run.head_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$REVISION"
-          python3 scripts/deploy_test.py --check
-          git archive --format=tar.gz -o "$RUNNER_TEMP/release.tar.gz" HEAD -- \
-            backend frontend infra scripts tests/fixtures Dockerfile .dockerignore \
-            alembic.ini pyproject.toml uv.lock compose.yaml compose.staging.yaml
-          mkdir "$RUNNER_TEMP/bundle"
-          mv "$RUNNER_TEMP/release.tar.gz" "$RUNNER_TEMP/bundle/"
-          cd "$RUNNER_TEMP/bundle"
-          python "$GITHUB_WORKSPACE/scripts/bundle_staging.py"
+          bash scripts/package_staging.sh
       - name: Install the tested release on the staging host
         env:
           REVISION: ${{ github.event.workflow_run.head_sha }}
