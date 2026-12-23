@@ -1,3 +1,4 @@
+import { configRows } from "../shared/config-rows.js";
 import { api, getCredential } from "../shared/auth.js";
 import { currentIdentity } from "../shared/d-session.js";
 import { canOpenFacilities, hasAdminAccess, hasGlobalGrant } from "./admin-access.js";
@@ -7,15 +8,15 @@ const $ = id => document.getElementById(id);
 const configFields = {
   M1: [["maxReservationHours", "单次预约上限（小时）", "number", 1, 24]],
   M2: [
-    ["applicationScopes", "申请范围（JSON 数组）", "json"],
-    ["approvalLevels", "审批级别及审批人（JSON 数组）", "json"],
+    ["applicationScopes", "申请范围", "rows"],
+    ["approvalLevels", "审批级别", "rows"],
     ["clockStart", "超时起算点", [["SUBMISSION", "提交申请"], ["CURRENT_LEVEL", "进入当前审批级别"]]],
     ["timeoutSeconds", "审批超时（秒）", "number", 1],
     ["checkIntervalSeconds", "超时检查间隔（秒）", "number", 1],
   ],
   M3: [
     ["checkIntervalSeconds", "超时检查间隔（秒）", "number", 1],
-    ["rules", "各阶段超时规则（JSON 数组）", "json"],
+    ["rules", "超时通知规则", "rows"],
   ],
   D: [
     ["authMethod", "认证方式", [["PASSWORD", "密码"]]],
@@ -29,6 +30,7 @@ const rolesById = new Map();
 const cursor = { roles: null, users: null };
 let identity, pendingKey, pending, config, role, assignment;
 let facilities;
+const configReaders = new Map();
 let busy = false;
 
 function status(message, error = false) {
@@ -132,6 +134,7 @@ function option(value, label) {
 }
 
 function clearConfig() {
+  configReaders.clear();
   config = null;
   $("config-form").hidden = true;
   $("config-version").hidden = true;
@@ -144,9 +147,14 @@ function showConfig(owner, current) {
   $("config-version").hidden = false;
   const writable = canConfigure(owner, "manage");
   const fields = configFields[owner].map(([name, caption, type, min, max]) => {
+    if (type === "rows") {
+      const editor = configRows(name, caption, current[name] ?? [], writable);
+      configReaders.set(name, editor.read);
+      return editor.element;
+    }
     const label = document.createElement("label");
     label.textContent = caption;
-    const control = document.createElement(type === "json" ? "textarea" : type === "number" ? "input" : "select");
+    const control = document.createElement(type === "number" ? "input" : "select");
     control.name = name;
     control.disabled = !writable;
     control.required = true;
@@ -155,12 +163,10 @@ function showConfig(owner, current) {
       control.step = "1";
       control.min = min;
       if (max !== undefined) control.max = max;
-    } else if (type === "json") {
-      control.rows = 5;
     } else {
       control.append(option("", "请选择"), ...type.map(([value, text]) => option(value, text)));
     }
-    control.value = type === "json" ? JSON.stringify(current[name], null, 2) : current[name] ?? "";
+    control.value = current[name] ?? "";
     label.append(control);
     return label;
   });
@@ -173,12 +179,12 @@ function readConfig() {
   const owner = $("config-owner").value;
   const controls = $("config-form").elements;
   const values = {};
-  for (const [name, caption, type] of configFields[owner]) {
-    const value = controls.namedItem(name).value;
-    try {
-      values[name] = type === "json" ? JSON.parse(value) : type === "number" ? Number(value) : value;
-      if (type === "json" && !Array.isArray(values[name])) throw new Error();
-    } catch { throw new Error(caption + "须填写有效的 JSON 数组。"); }
+  for (const [name, , type] of configFields[owner]) {
+    if (type === "rows") values[name] = configReaders.get(name)();
+    else {
+      const value = controls.namedItem(name).value;
+      values[name] = type === "number" ? Number(value) : value;
+    }
   }
   return { owner, config: values, expectedVersion: config.version };
 }
@@ -319,6 +325,8 @@ async function start() {
   const owners = Object.keys(configFields).filter(owner => canConfigure(owner, "read") || canConfigure(owner, "manage"));
   $("config-panel").hidden = !owners.length;
   $("config-owner").append(...owners.map(owner => option(owner, configLabels[owner])));
+  const requestedOwner = new URLSearchParams(location.search).get("owner");
+  if (owners.includes(requestedOwner)) $("config-owner").value = requestedOwner;
   $("roles-panel").hidden = !canReadRoles() && !canWriteRoles();
   $("list-roles").hidden = !canReadRoles();
   $("new-role").hidden = !canWriteRoles();
@@ -335,15 +343,18 @@ async function start() {
     };
     $("config-owner").addEventListener("change", chooseOwner);
     chooseOwner();
-    $("load-config").addEventListener("click", () => void run(async () => {
+    const loadConfig = () => run(async () => {
       const owner = $("config-owner").value;
       clearConfig();
       const { config: current } = await api("m1", "get_config", { owner });
       showConfig(owner, current);
       status("");
-    }));
+    });
+    $("load-config").addEventListener("click", loadConfig);
+    if (owners.includes(requestedOwner) && canConfigure(requestedOwner, "read")) await loadConfig();
     bindForm("config-form", () => mutate("update_config", readConfig()));
   }
+  if (requestedOwner && !owners.includes(requestedOwner)) status("当前账号无该模块的配置权限。", true);
   for (const kind of ["roles", "users"]) {
     $("list-" + kind).addEventListener("click", () => void run(() => listEntries(kind, false)));
     $("more-" + kind).addEventListener("click", () => void run(() => listEntries(kind, true)));

@@ -105,6 +105,22 @@ def _mutate(db, query):
     return _roles(db, [row])[0]
 
 
+def _require_global_admin(db):
+    # 在 S05 独占事务锁内检查已 flush 的变更，包含自定义角色和多角色授权。
+    admin = (
+        select(User.user_id)
+        .join(UserRole, UserRole.user_id == User.user_id)
+        .join(Role, Role.role_id == UserRole.role_id)
+        .join(RoleGrant, RoleGrant.role_id == Role.role_id)
+        .where(User.account_status == 'ACTIVE', Role.status == 'ACTIVE',
+               RoleGrant.permission_code == 'd.rbac.manage',
+               RoleGrant.scope_type == 'GLOBAL', RoleGrant.scope_id.is_(None))
+        .limit(1)
+    )
+    if db.scalar(admin) is None:
+        raise ApiError('CONFLICT', '必须保留至少一名有效的全局权限管理员，请先将管理权限授予其他有效账号')
+
+
 def _read(db, query, access):
     if query.operation == 'GET_ROLE':
         return _roles(db, [_require(db, Role, query.roleId)])[0]
@@ -177,6 +193,8 @@ def manage_roles(*, input, actor_mode, source_module, user_id=None):
                     result = MUTATION_RESULT.validate_python(previous.response_data).model_dump()
                 else:
                     result = _mutate(db, query)
+                    if query.operation != 'CREATE_ROLE':
+                        _require_global_admin(db)
                     db.add(RoleRequest(request_id=query.requestId, input_data=payload, response_data=result,
                                        requested_by_user_id=user_id, created_at=utc_now()))
                     db.flush()

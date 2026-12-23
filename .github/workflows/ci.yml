@@ -11,8 +11,12 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: CampusFlow checks
+  suites:
+    name: Test ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [shared, d, m1, m2, m3, integration]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -35,9 +39,20 @@ jobs:
           uv run --no-sync python scripts/clock.py init
           docker compose config -q
       - name: Frontend and module tests
-        run: bash scripts/ci_test.sh
+        if: matrix.suite != 'integration'
+        run: bash scripts/ci_test.sh "${{ matrix.suite }}"
       - name: Build, migrate and test real services
+        if: matrix.suite == 'integration'
         run: bash scripts/ci_integration.sh
       - name: Show container status on failure
         if: failure()
         run: docker compose -p "$CAMPUSFLOW_TEST_PROJECT" ps -a
+
+  verify:
+    name: CampusFlow checks
+    needs: suites
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every suite to pass
+        run: test "${{ needs.suites.result }}" = success

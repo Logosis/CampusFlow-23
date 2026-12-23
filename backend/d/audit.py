@@ -5,11 +5,11 @@ import logging
 from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import false, or_, select, text, true, tuple_
+from sqlalchemy import case, false, literal, or_, select, text, true, tuple_
 from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
 from backend.d.audit_schemas import AUDIT_INPUT
-from backend.d.models import AuditEvent, Space, User
+from backend.d.models import AuditEvent, PublicConfigRequest, RoleRequest, Space, User
 from backend.d.pagination import decode_cursor, encode_cursor
 from backend.d.permissions import check_permission_in_session, check_user_permission_in_session
 from backend.shared.clock import format_time, parse_time, utc_now
@@ -96,12 +96,48 @@ def _append(query, mode, peer, user_id):
     return result
 
 
-def _visible(scopes):
+def _event_rows(*, include_admin):
+    """D 的成功回执与管理变更同事务持久化。直接读回执，避免依赖另一次审计写入。"""
+    events = select(
+        AuditEvent.audit_id, AuditEvent.request_id, AuditEvent.source_module, AuditEvent.actor_type,
+        AuditEvent.actor_user_id, AuditEvent.object_type, AuditEvent.business_id, AuditEvent.space_id,
+        AuditEvent.action, AuditEvent.occurred_at, AuditEvent.result, AuditEvent.summary, AuditEvent.verified_by,
+    )
+    if not include_admin:
+        return events.subquery()
+
+    def admin_rows(model, service, target_type, target_id, action, summary):
+        # 不同管理接口可以复用请求号。仅投影审计字段，不返回授权明细或原始回执。
+        request_id = literal(service + ':') + model.request_id
+        return select(
+            literal('aud-d-') + request_id, request_id, literal('D'), literal('USER'),
+            model.requested_by_user_id, target_type, target_id, literal(None),
+            action, model.created_at, literal('SUCCESS'), summary, literal('D'),
+        )
+
+    operation = RoleRequest.input_data['operation'].as_string()
+    assignment = operation == 'SET_USER_ROLES'
+    role_rows = admin_rows(
+        RoleRequest, 'S05', case((assignment, 'USER'), else_='ROLE'),
+        case((assignment, RoleRequest.response_data['userId'].as_string()),
+             else_=RoleRequest.response_data['roleId'].as_string()),
+        operation, case({'SET_USER_ROLES': '修改用户角色', 'CREATE_ROLE': '新增角色',
+                         'UPDATE_ROLE': '修改角色及权限', 'DISABLE_ROLE': '停用角色'},
+                        value=operation, else_='角色管理变更'),
+    )
+    config_rows = admin_rows(
+        PublicConfigRequest, 'S12', literal('PUBLIC_CONFIG'), literal('public-config'),
+        literal('UPDATE_PUBLIC_CONFIG'), literal('修改通知重试次数'),
+    )
+    return events.union_all(role_rows, config_rows).subquery()
+
+
+def _visible(scopes, events):
     if any(scope['type'] == 'GLOBAL' for scope in scopes):
         return true()
     spaces = [scope['id'] for scope in scopes if scope['type'] == 'SPACE']
     departments = [scope['id'] for scope in scopes if scope['type'] == 'DEPARTMENT']
-    return or_(AuditEvent.space_id.in_(spaces), AuditEvent.space_id.in_(
+    return or_(events.c.space_id.in_(spaces), events.c.space_id.in_(
         select(Space.space_id).where(Space.department_id.in_(departments)))) if spaces or departments else false()
 
 
@@ -109,17 +145,21 @@ def _query(query, mode, peer, user_id):
     with session_factory('d')() as db:
         access = _access(db, 'd.audit.read', None, mode, peer, user_id)
         scopes = access['allowedScopes']
-        statement = select(AuditEvent)
         source = peer.upper() if mode == 'SYSTEM' else query.sourceModule
+        # 局部授权查列表时可跳过全局回执。GET 保留存在性判断，越界仍返回 FORBIDDEN。
+        include_admin = source in {None, 'D'} and (
+            query.operation == 'GET' or any(scope['type'] == 'GLOBAL' for scope in scopes))
+        events = _event_rows(include_admin=include_admin)
+        statement = select(events)
         if source is not None:
-            statement = statement.where(AuditEvent.source_module == source)
+            statement = statement.where(events.c.source_module == source)
         if query.operation == 'GET':
-            statement = statement.where(AuditEvent.audit_id == query.auditId) if query.auditId is not None else (
-                statement.where(AuditEvent.request_id == query.requestId))
+            statement = statement.where(events.c.audit_id == query.auditId) if query.auditId is not None else (
+                statement.where(events.c.request_id == query.requestId))
             # 先以当前范围筛选，最多取2条即可判断可见的跨来源重名。
-            rows = db.scalars(statement.where(_visible(scopes)).limit(2)).all()
+            rows = db.execute(statement.where(_visible(scopes, events)).limit(2)).all()
             if not rows:
-                exists = db.scalar(statement.with_only_columns(AuditEvent.audit_id).limit(1))
+                exists = db.scalar(statement.with_only_columns(events.c.audit_id).limit(1))
                 if exists is not None:
                     raise ApiError('FORBIDDEN', '审计记录不在当前授权范围内')
                 raise ApiError('NOT_FOUND', '未找到可查询审计，不代表原请求不会稍后完成')
@@ -135,16 +175,16 @@ def _query(query, mode, peer, user_id):
                    'subjectType': access['subjectType'], 'subjectId': access['subjectId'],
                    'sourceModule': peer, 'scopes': scopes}
         after = decode_cursor(query.cursor, context)
-        statement = statement.where(_visible(scopes))
-        for value, column in [(query.businessId, AuditEvent.business_id), (query.objectType, AuditEvent.object_type),
-                              (query.action, AuditEvent.action), (query.actorUserId, AuditEvent.actor_user_id),
-                              (query.spaceId, AuditEvent.space_id)]:
+        statement = statement.where(_visible(scopes, events))
+        for value, column in [(query.businessId, events.c.business_id), (query.objectType, events.c.object_type),
+                              (query.action, events.c.action), (query.actorUserId, events.c.actor_user_id),
+                              (query.spaceId, events.c.space_id)]:
             if value is not None:
                 statement = statement.where(column == value)
         if query.timeFrom is not None:
-            statement = statement.where(AuditEvent.occurred_at >= parse_time(query.timeFrom))
+            statement = statement.where(events.c.occurred_at >= parse_time(query.timeFrom))
         if query.timeTo is not None:
-            statement = statement.where(AuditEvent.occurred_at < parse_time(query.timeTo))
+            statement = statement.where(events.c.occurred_at < parse_time(query.timeTo))
         if after is not None:
             try:
                 key = json.loads(after)
@@ -153,8 +193,8 @@ def _query(query, mode, peer, user_id):
                 after_time = parse_time(key[0])
             except (ValueError, TypeError):
                 raise ApiError('INVALID_ARGUMENT', '审计分页游标无效') from None
-            statement = statement.where(tuple_(AuditEvent.occurred_at, AuditEvent.audit_id) < (after_time, key[1]))
-        rows = db.scalars(statement.order_by(AuditEvent.occurred_at.desc(), AuditEvent.audit_id.desc())
+            statement = statement.where(tuple_(events.c.occurred_at, events.c.audit_id) < (after_time, key[1]))
+        rows = db.execute(statement.order_by(events.c.occurred_at.desc(), events.c.audit_id.desc())
                           .limit(query.limit + 1)).all()
         selected = rows[:query.limit]
         cursor = None

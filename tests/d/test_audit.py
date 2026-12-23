@@ -319,6 +319,87 @@ def login(client, fixture_data, account='admin'):
     return response.json()['data']['credential']
 
 
+def test_admin_changes_visible_once_after_audit_recovery(client, audit_db, fixture_data, monkeypatch):
+    from backend.d import roles, public_config
+
+    for module in (roles, public_config):
+        monkeypatch.setattr(module, 'session_factory', lambda _: audit_db)
+    token = login(client, fixture_data)
+    write = headers(token, 'm1', 'USER')
+    read = headers(token, None)
+    assignment = {'operation': 'SET_USER_ROLES', 'requestId': 'change-1', 'userId': 'u-student1',
+                  'roleIds': ['r-student', 'r-technician'], 'expectedVersion': 1}
+    setting = {'operation': 'UPDATE', 'requestId': 'change-1', 'expectedVersion': 1,
+               'authMethod': 'PASSWORD', 'notificationChannel': 'EMAIL', 'notificationRetryLimit': 1}
+    # 同一编号在两个管理接口中合法。只让 S11 不可用，保留 D 自身的业务存储。
+    with monkeypatch.context() as outage:
+        def unavailable(_):
+            raise SQLAlchemyTimeoutError('audit unavailable')
+        outage.setattr(service, 'session_factory', unavailable)
+        assert client.post(PATH, json=listing(), headers=read).status_code == 503
+        for endpoint, change in [('manage_roles', assignment), ('manage_public_config', setting)]:
+            for _ in range(2):
+                assert client.post('/api/v1/d/' + endpoint, json=change, headers=write).status_code == 200
+    assert client.post('/api/v1/d/manage_roles', json=assignment | {'requestId': 'stale'},
+                       headers=write).status_code == 409
+    query = listing(sourceModule='D', actorUserId='u-admin', limit=1)
+    page = client.post(PATH, json=query, headers=read).json()['data']
+    assert len(page['items']) == 1 and page['nextCursor']
+    last = client.post(PATH, json=query | {'cursor': page['nextCursor']}, headers=read).json()['data']
+    assert len(last['items']) == 1 and last['nextCursor'] is None
+    events = page['items'] + last['items']
+    assert {e['action'] for e in events} == {'SET_USER_ROLES', 'UPDATE_PUBLIC_CONFIG'}
+    assert len({e['requestId'] for e in events}) == 2
+    for e in events:
+        assert e['actorId'] == 'u-admin' and e['verifiedBy'] == 'D' and e['result'] == 'SUCCESS'
+        assert e['occurredAt'] == format_time(START)
+        assert perform(get(requestId=e['requestId'], sourceModule='D'), peer=None,
+                       mode='USER', user='u-admin') == e
+        denied('NOT_FOUND', lambda: perform({'operation': 'GET', 'auditId': e['auditId']}, peer='m1'))
+    filtered = listing(businessId='u-student1', action='SET_USER_ROLES')
+    assigned = next(e for e in events if e['action'] == 'SET_USER_ROLES')
+    assert assigned['businessId'] == 'u-student1' and assigned['objectType'] == 'USER'
+    assert client.post(PATH, json=filtered, headers=read).json()['data']['items'] == [assigned]
+    with audit_db.begin() as db:
+        restrict(db, 'd.audit.read', 'DEPARTMENT', 'dep-cs')
+    assert client.post(PATH, json=listing(), headers=read).json()['data']['items'] == []
+    for e in events:
+        assert client.post(PATH, json={'operation': 'GET', 'auditId': e['auditId']},
+                           headers=read).status_code == 403
+
+
+def test_role_lifecycle_audit_uses_stable_target_without_grants(audit_db, monkeypatch):
+    from backend.d import roles
+    monkeypatch.setattr(roles, 'session_factory', lambda _: audit_db)
+    def change(operation, **data):
+        return roles.manage_roles(input={'operation': operation, 'requestId': operation, **data},
+                                  source_module='m1', actor_mode='USER', user_id='u-admin')
+    role_id = change('CREATE_ROLE', name='test', grants=[])['roleId']
+    change('UPDATE_ROLE', roleId=role_id, expectedVersion=1, status='ACTIVE', name='edit', grants=[])
+    change('DISABLE_ROLE', roleId=role_id, expectedVersion=2)
+    events = perform(listing(businessId=role_id), peer=None, mode='USER', user='u-admin')['items']
+    assert len(events) == 3 and {e['action'] for e in events} == {'CREATE_ROLE', 'UPDATE_ROLE', 'DISABLE_ROLE'}
+    for e in events:
+        assert e['objectType'] == 'ROLE' and e['spaceId'] is None and e['sourceModule'] == 'D'
+        assert AuditEventOutput.model_validate(e).model_dump() == e
+
+
+@pytest.mark.parametrize('peer,data', [
+    ('m1', payload(sourceModule='M1', actorType='SYSTEM', actorId='M1', objectType='RESERVATION',
+                   businessId='reservation-1', action='CANCEL_MAINTENANCE', summary='教室维修取消个人预约且不记违约')),
+    ('m2', payload(sourceModule='M2', actorId='u-approver1', objectType='M2_APPLICATION',
+                   businessId='application-1', action='SUBMIT_APPROVAL', result='REJECTED', summary='无审批权限')),
+])
+def test_business_module_report_replay_and_admin_lookup(audit_db, peer, data):
+    event = perform(data, peer=peer)
+    assert perform(data, peer=peer) == event
+    page = perform(listing(businessId=data['businessId']), peer=None, mode='USER', user='u-admin')
+    assert page['items'] == [event]
+    assert event['verifiedBy'] == data['sourceModule']
+    for key in ('action', 'actorType', 'actorId', 'occurredAt', 'summary', 'result'):
+        assert event[key] == data[key]
+
+
 def test_http_contract_auth_health_and_no_private_fields(client, fixture_data, monkeypatch):
     admin = login(client, fixture_data)
     student = login(client, fixture_data, 'student1')

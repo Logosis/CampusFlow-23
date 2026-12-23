@@ -47,6 +47,7 @@ jobs:
       - name: Install the tested release on the staging host
         env:
           REVISION: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
           STAGING_USER: ${{ secrets.STAGING_USER }}
           STAGING_KEY: ${{ secrets.STAGING_KEY }}
@@ -67,17 +68,8 @@ jobs:
           unset STAGING_KEY STAGING_KNOWN_HOSTS
           bundle="$RUNNER_TEMP/bundle/staging.tar"
           digest=$(sha256sum "$bundle" | cut -d' ' -f1)
-          test "$(GH_TOKEN='${{ github.token }}' gh api 'repos/${{ github.repository }}/commits/main' --jq .sha)" = "$REVISION"
+          test "$(gh api 'repos/${{ github.repository }}/commits/main' --jq .sha)" = "$REVISION"
+          unset GH_TOKEN
           ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$hosts" -o ConnectTimeout=15 -i "$key" \
-            "$STAGING_USER@$STAGING_HOST" "set -eu
-              umask 077
-              mkdir -p campusflow-staging/releases
-              cd campusflow-staging/releases
-              release=\$(mktemp -d '$REVISION.XXXXXXXX')
-              cd \"\$release\"
-              cat > staging.tar
-              echo '$digest  staging.tar' | sha256sum -c -
-              (umask 022 && tar -xf staging.tar && tar -xzf release.tar.gz)
-              printf '%s\\n' '$REVISION' > REVISION
-              python3 fast.py" < "$bundle"
+            "$STAGING_USER@$STAGING_HOST" "campusflow-deploy $REVISION $digest" < "$bundle"

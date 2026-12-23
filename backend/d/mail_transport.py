@@ -58,7 +58,7 @@ def load_mail_config():
     return MailConfig(host, port, sender, security, username, password)
 
 
-def build_message(*, delivery_id, recipient, title, body, created_at, sender):
+def build_message(*, delivery_id, recipient, title, body, created_at, sender, retry_business_id=None):
     """稳定Message-ID仅便于追踪，不承诺SMTP服务器按此去重。"""
     if not isinstance(delivery_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,180}', delivery_id):
         raise ValueError('Invalid internal delivery identifier')
@@ -76,6 +76,10 @@ def build_message(*, delivery_id, recipient, title, body, created_at, sender):
     message['Subject'] = title
     message['Date'] = format_datetime(created_at.astimezone(timezone.utc), usegmt=True)
     message['Message-ID'] = f'<{delivery_id}@campusflow.local>'
+    # 仅在生成重发邮件时附注，原业务正文仍按 2000 字限制校验并保持不变。
+    if retry_business_id is not None:
+        code = ' '.join(retry_business_id.splitlines())
+        body += f'\n\n业务编号：{code}\n如您已收到本通知，请忽略重复邮件。'
     message.set_content(body, charset='utf-8', cte='quoted-printable')
     return message.as_bytes()
 
@@ -88,11 +92,11 @@ def _rejected(code, stage, *, uncertain=False):
     return MailResult('UNKNOWN' if uncertain else 'PERMANENT_FAILURE', 'SMTP_PROTOCOL_ERROR')
 
 
-def send_email(*, delivery_id, recipient, title, body, created_at, config=None):
+def send_email(*, delivery_id, recipient, title, body, created_at, config=None, retry_business_id=None):
     """一次调用仅尝试一个收件人一次；只返回受控原因，不返回服务器原始文本。"""
     config = load_mail_config() if config is None else config
     wire = build_message(delivery_id=delivery_id, recipient=recipient, title=title, body=body,
-                         created_at=created_at, sender=config.sender)
+                         created_at=created_at, sender=config.sender, retry_business_id=retry_business_id)
     client = None
     data_started = False
     stage = 'CONNECT'
@@ -122,7 +126,7 @@ def send_email(*, delivery_id, recipient, title, body, created_at, config=None):
         if code not in {250, 251}:
             return _rejected(code, stage)
         stage = 'DATA'
-        # 从发起DATA开始对断线保守处理；不能确定是否已经接收正文时不自动重发。
+        # 发起 DATA 后断线无法确认正文是否已被接收，由投递队列决定是否重试。
         data_started = True
         code, _ = client.data(wire)
         if code == 250:

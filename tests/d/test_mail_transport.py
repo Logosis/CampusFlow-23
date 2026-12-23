@@ -83,6 +83,19 @@ def test_mime_chinese_plain_text_one_recipient_and_stable_id():
     assert b'\n' not in first.replace(b'\r\n', b'')
 
 
+def test_retry_note_only_on_retransmission_with_full_length_body(smtp):
+    args = ARGS | {'body': '甲' * 2000}
+    mail.send_email(**args, config=CONFIG)
+    first = BytesParser(policy=policy.default).parsebytes(smtp.wire)
+    assert first.get_content().rstrip() == args['body']
+    for _ in range(2):
+        mail.send_email(**args, config=CONFIG, retry_business_id='work-1')
+        retry = BytesParser(policy=policy.default).parsebytes(smtp.wire)
+        assert retry['Message-ID'] == first['Message-ID']
+        assert retry.get_content().replace('\r\n', '\n') == (
+            args['body'] + '\n\n业务编号：work-1\n如您已收到本通知，请忽略重复邮件。\n')
+
+
 @pytest.mark.parametrize('field,value', [
     ('delivery_id', 'x\r\nBcc:x@y.test'), ('recipient', 'a@b.test,c@d.test'),
     ('recipient', 'a\n@b.test'), ('title', 'x\nBcc:x@y.test'), ('title', ''),

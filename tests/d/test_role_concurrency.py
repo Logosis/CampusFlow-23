@@ -117,6 +117,21 @@ def compete(first, second):
         return left.result(timeout=30), right.result(timeout=30)
 
 
+def test_two_admins_cannot_both_remove_themselves(role_concurrent_db):
+    assign = {'operation': 'SET_USER_ROLES', 'userId': 'u-student1', 'roleIds': ['r-admin'],
+              'requestId': 'handover', 'expectedVersion': 1}
+    assert request(assign)['version'] == 2
+    remove = assign | {'roleIds': []}
+    results = compete(
+        lambda: request(remove | {'userId': 'u-admin', 'requestId': 'remove-first'}),
+        lambda: request(remove | {'expectedVersion': 2, 'requestId': 'remove-second'}, user='u-student1'),
+    )
+    assert sum(isinstance(r, dict) and r['roleIds'] == [] for r in results) == 1
+    assert 'CONFLICT' in results
+    with role_concurrent_db() as db:
+        assert db.scalar(select(func.count()).select_from(UserRole).where(UserRole.role_id == 'r-admin')) == 1
+
+
 def test_duplicate_create_commits_one_role_and_receipt(role_concurrent_db):
     left, right = compete(lambda: request(create_input()), lambda: request(create_input()))
     assert isinstance(left, dict) and left == right
