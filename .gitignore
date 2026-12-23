@@ -8,6 +8,16 @@
 # 本地工作产物
 *.log
 __pycache__/
+.venv/
+.cache/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
 /tmp/
 .DS_Store
 Thumbs.db
+
+# 本模块测试用的本地 SQLite 文件（不入库）
+*.sqlite3
+*.sqlite3-journal
