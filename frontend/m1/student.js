@@ -1,7 +1,8 @@
 import { api, getCredential } from "../shared/auth.js";
 import { currentIdentity } from "../shared/d-session.js";
 import { canOpenFacilities, hasAdminAccess, canReadUsage } from "./admin-access.js";
-import { campusToUtc, formatCampusTime } from "./campus-time.js";
+import { formatCampusTime } from "./campus-time.js";
+import { loadRooms, setupTimeFields, timeRange } from "./student-filters.js";
 
 const $ = id => document.getElementById(id);
 const m1 = (fn, body) => api("m1", fn, body);
@@ -46,10 +47,20 @@ async function run(action) {
   }
 }
 
-function timeRange({ startTime, endTime }) {
-  if (!startTime && !endTime) return {};
-  if (!startTime || !endTime) throw new Error("请同时填写开始和结束时间。");
-  return { startTime: campusToUtc(startTime), endTime: campusToUtc(endTime) };
+async function populateRooms() {
+  const select = $("search-form").elements.spaceId;
+  $("room-alert").hidden = true;
+  select.disabled = true;
+  try {
+    const rooms = await loadRooms(input => m1("search_seats", input));
+    select.replaceChildren(new Option(rooms.size ? "全部自习室" : "暂无可选自习室", ""));
+    for (const [id, label] of rooms) select.add(new Option(label, id));
+    select.disabled = !rooms.size;
+  } catch (error) {
+    if (error.httpStatus === 401) { location.replace("/login.html"); return; }
+    select.replaceChildren(new Option("全部自习室", ""));
+    $("room-alert").hidden = false;
+  }
 }
 
 function values(form) {
@@ -107,7 +118,7 @@ function historyCard(item) {
     $("rebook-seat").textContent = item.seatId;
     $("rebook-form").reset();
     $("rebook-section").hidden = false;
-    $("rebook-form").elements.startTime.focus();
+    $("rebook-form").elements.startDate.focus();
   }));
   card.append(meta, buttons);
   return card;
@@ -115,6 +126,16 @@ function historyCard(item) {
 
 function paged(fn, hostId, moreId, render, empty) {
   let input, cursor;
+  // Invalidate old booking buttons, including a page still in flight, when filters change.
+  const clear = () => {
+    input = cursor = null;
+    $(hostId).replaceChildren();
+    $(moreId).hidden = true;
+  };
+  if (hostId === "search-results") {
+    $("search-form").addEventListener("input", clear);
+    $("search-form").addEventListener("reset", clear);
+  }
   return async (nextInput, append = false) => {
     const host = $(hostId);
     const more = $(moreId);
@@ -124,7 +145,9 @@ function paged(fn, hostId, moreId, render, empty) {
       host.replaceChildren();
       more.hidden = true;
     }
+    const requested = input;
     const page = await m1(fn, { ...input, limit: 20, ...(append ? { cursor } : {}) });
+    if (requested !== input) return;
     host.append(...page.items.map(item => render(item, input)));
     if (!host.childElementCount) host.textContent = empty;
     cursor = page.nextCursor;
@@ -218,16 +241,18 @@ async function start() {
   $("usage-entry").hidden = !canReadUsage(identity);
   pendingKey = "campusflow.m1.booking.pending." + identity.userId;
   pendingBooking = JSON.parse(sessionStorage.getItem(pendingKey) ?? "null");
+  for (const id of ["search-form", "history-form", "rebook-form"]) setupTimeFields($(id));
+  $("retry-rooms").addEventListener("click", populateRooms);
   onSubmit("search-form", form => {
     const raw = values(form);
     const input = timeRange(raw);
-    for (const key of ["spaceId", "socketTag"]) if (raw[key].trim()) input[key] = raw[key].trim();
+    for (const key of ["spaceId", "socketTag"]) if (raw[key]) input[key] = raw[key];
     return loadSearch(input);
   });
   onSubmit("checkin-form", checkIn);
   onSubmit("history-form", () => loadHistory(historyFilters()));
   onSubmit("rebook-form", async form => {
-    const result = await reserve({ seatId: rebookSeat, ...timeRange(values(form)) });
+    const result = await reserve({ seatId: rebookSeat, ...timeRange(values(form), true) });
     if (!result) return;
     $("rebook-section").hidden = true;
     await refreshHistory("预约成功：" + result.reservationId);
@@ -242,7 +267,8 @@ async function start() {
   $("more-seats").addEventListener("click", () => void run(() => loadSearch(null, true)));
   $("more-history").addEventListener("click", () => void run(() => loadHistory(null, true)));
   $("refresh").addEventListener("click", () => void run(() => loadHistory(historyFilters())));
-  await run(() => loadHistory({}));
+  $("history-form").addEventListener("reset", () => void run(() => loadHistory({})));
+  await Promise.all([populateRooms(), run(() => loadHistory({}))]);
 }
 
 void start().catch(error => {

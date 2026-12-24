@@ -14,6 +14,20 @@
     section { background:white; border:1px solid #dbe3ef; border-radius:16px; padding:20px; box-shadow:0 10px 28px #1e3a5f12; }
     h2 { margin:0 0 16px; font-size:19px; }
     form { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; align-items:end; }
+    .filters { grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 18px; }
+    .time-field { display:grid; grid-template-columns:minmax(0,1fr) minmax(105px,.6fr); gap:8px; }
+    .form-actions { grid-column:1/-1; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .form-actions .muted { margin-right:auto; }
+    .filters input,.filters select { background:white; color:#152238; min-width:0; width:100%; box-sizing:border-box; height:42px; font-size:15px; }
+    .filters label { min-width:0; }
+    #history { margin-top:16px; }
+    @media (max-width:700px) {
+      .filters { grid-template-columns:minmax(0,1fr); }
+      .form-actions .muted { width:100%; }
+      .form-actions button { flex:1; }
+      .time-field { grid-template-columns:minmax(0,1fr) 103px; }
+      .filters input,.filters select { font-size:16px; padding:8px; }
+    }
     label { display:grid; gap:6px; font-size:13px; color:#52627a; }
     input,select,button { font:inherit; border-radius:9px; padding:10px 12px; border:1px solid #cbd5e1; }
     button { border:0; background:#0f766e; color:white; cursor:pointer; font-weight:650; }
@@ -41,13 +55,24 @@
   <div id="notice" role="status"></div>
   <section>
     <h2>查找座位</h2>
-    <form id="search-form">
-      <label>教室编号（可省）<input name="spaceId" placeholder="例如 sp-school"></label>
+    <form id="search-form" class="filters">
+      <label>自习室<select name="spaceId" disabled><option value="">正在加载自习室…</option></select></label>
       <label>插座类型<select name="socketTag"><option value="">不限</option><option value="FIXED">固定插座</option><option value="RAIL">导轨插座</option></select></label>
-      <label>开始时间（北京时间）<input name="startTime" type="datetime-local"></label>
-      <label>结束时间（北京时间）<input name="endTime" type="datetime-local"></label>
-      <button>搜索</button>
+      <div class="time-field">
+        <label>开始日期<input name="startDate" type="date"></label>
+        <label>开始时间<select name="startHour"><option value="">整点</option></select></label>
+      </div>
+      <div class="time-field">
+        <label>结束日期<input name="endDate" type="date"></label>
+        <label>结束时间<select name="endHour"><option value="">整点</option></select></label>
+      </div>
+      <div class="form-actions">
+        <span class="muted">北京时间 · 不选时段可浏览座位，选好时段后可预约。</span>
+        <button type="reset" class="secondary">重置</button>
+        <button>查找座位</button>
+      </div>
     </form>
+    <div id="room-alert" role="status" hidden>自习室列表加载失败，仍可搜索全部自习室。 <button type="button" class="secondary" id="retry-rooms">重新加载</button></div>
     <div id="search-results" class="cards" style="margin-top:16px"></div>
     <button type="button" class="secondary" id="more-seats" hidden>更多座位</button>
   </section>
@@ -66,21 +91,40 @@
   </section>
   <section>
     <div class="toolbar"><h2 style="margin-right:auto">我的预约</h2><button id="refresh" class="secondary">刷新</button></div>
-    <form id="history-form">
+    <form id="history-form" class="filters">
       <label>预约状态<select name="status"><option value="">不限</option><option value="RESERVED">待签到</option><option value="CHECKED_IN">已签到</option><option value="ENDED">已结束</option><option value="CANCELLED_NO_SHOW">未签到取消</option><option value="CANCELLED_MAINTENANCE">维修取消</option></select></label>
-      <label>筛选起点（北京时间）<input name="startTime" type="datetime-local"></label>
-      <label>筛选终点（北京时间）<input name="endTime" type="datetime-local"></label>
-      <button>筛选</button>
+      <span class="muted">按预约开始时间筛选，使用北京时间，不含结束时刻。</span>
+      <div class="time-field">
+        <label>开始日期<input name="startDate" type="date"></label>
+        <label>开始时间<select name="startHour"><option value="">整点</option></select></label>
+      </div>
+      <div class="time-field">
+        <label>结束日期<input name="endDate" type="date"></label>
+        <label>结束时间<select name="endHour"><option value="">整点</option></select></label>
+      </div>
+      <div class="form-actions">
+        <button type="reset" class="secondary">重置</button>
+        <button>筛选</button>
+      </div>
     </form>
     <div id="history" class="cards"></div>
     <button type="button" class="secondary" id="more-history" hidden>更多预约</button>
   </section>
   <section id="rebook-section" hidden>
     <h2>重新预约 <span id="rebook-seat"></span></h2>
-    <form id="rebook-form">
-      <label>新开始时间（北京时间）<input name="startTime" type="datetime-local" required></label>
-      <label>新结束时间（北京时间）<input name="endTime" type="datetime-local" required></label>
-      <button data-booking>提交新预约</button>
+    <form id="rebook-form" class="filters">
+      <div class="time-field">
+        <label>开始日期<input name="startDate" type="date" required></label>
+        <label>开始时间<select name="startHour" required><option value="">整点</option></select></label>
+      </div>
+      <div class="time-field">
+        <label>结束日期<input name="endDate" type="date" required></label>
+        <label>结束时间<select name="endHour" required><option value="">整点</option></select></label>
+      </div>
+      <div class="form-actions">
+        <span class="muted">北京时间 · 请选择新的预约时段。</span>
+        <button data-booking>提交新预约</button>
+      </div>
     </form>
   </section>
 </main>
