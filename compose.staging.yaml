@@ -4,9 +4,6 @@ x-test-service: &test-service
   restart: unless-stopped
   image: campusflow-test:${CAMPUSFLOW_REVISION:?missing revision}
   pull_policy: never
-  env_file: !reset []
-  ports: !reset []
-  volumes: !reset []
   environment: &test-environment
     APP_ENV: test
     TEST_CLOCK_FILE: ""
@@ -25,17 +22,29 @@ services:
     ports: !reset []
   d:
     <<: *test-service
+    env_file: !override []
+    ports: !override []
+    volumes: !override []
     environment:
       <<: *test-environment
       D_SESSION_SECRET: ${D_SESSION_SECRET:?missing session secret}
   m1:
     <<: *test-service
+    env_file: !override []
+    ports: !override []
+    volumes: !override []
     build: !reset null
   m2:
     <<: *test-service
+    env_file: !override []
+    ports: !override []
+    volumes: !override []
     build: !reset null
   m3:
     <<: *test-service
+    env_file: !override []
+    ports: !override []
+    volumes: !override []
     build: !reset null
   gateway:
     restart: unless-stopped
